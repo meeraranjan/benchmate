@@ -1,0 +1,6 @@
+# Sim only: SO-101 with the gripper force cap at 20%.
+extends = ["so101-sim-only-no-real-arm", "so101-soft-gripper-camera-assembly"]
+name = "so101-mujoco-grip20"
+
+[gripper]
+force_fraction = 0.2

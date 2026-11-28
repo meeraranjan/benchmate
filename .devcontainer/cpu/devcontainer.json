@@ -1,0 +1,40 @@
+{
+  // No GPU: MuJoCo renders in software (OSMesa). Camera frames in the sim are slower.
+  "name": "BenchMate (CPU only)",
+  "build": {
+    "dockerfile": "../Dockerfile",
+    "context": ".."
+  },
+
+  "workspaceFolder": "/root/bm_ws",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/root/bm_ws,type=bind",
+
+  "runArgs": [
+    "--net=host",
+    "-e", "DISPLAY",
+    "-v", "/tmp/.X11-unix:/tmp/.X11-unix",
+
+    // SO-101 serial port and USB cameras, including ones plugged in later.
+    "-v", "/dev:/dev",
+    "-v", "/run/udev:/run/udev:ro",
+    "--device-cgroup-rule=c 166:* rmw",
+    "--device-cgroup-rule=c 188:* rmw",
+    "--device-cgroup-rule=c 81:* rmw"
+  ],
+
+  // Claude Code settings and history survive container rebuilds.
+  "mounts": [
+    "source=bm-claude-config,target=/root/.claude,type=volume"
+  ],
+
+  "remoteUser": "root",
+
+  "containerEnv": {
+    "SHELL": "/bin/bash",
+    "CLAUDE_CONFIG_DIR": "/root/.claude",
+    "MUJOCO_GL": "osmesa",
+    "PYOPENGL_PLATFORM": "osmesa"
+  },
+
+  "postCreateCommand": "bash .devcontainer/post-create.sh"
+}

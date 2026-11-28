@@ -1,0 +1,33 @@
+[project]
+name = "benchmate"
+version = "0.1.0"
+description = "SO-101 workbench co-pilot: reusable RUA skills, dual-stream memory, HUD"
+requires-python = ">=3.12"
+dependencies = [
+    # Published wheel matching the ../rua checkout (v0.1.8): SDK + station server + media companion.
+    "hebbian-rua==0.1.8",
+    "numpy>=2.1",
+    "opencv-python-headless>=4.10",
+    "cyclopts>=3.0",
+]
+
+[project.optional-dependencies]
+gemini = ["hebbian-rua[gemini]==0.1.8", "google-genai>=1.0"]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+
+[tool.uv]
+package = true
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["skills", "stubs"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

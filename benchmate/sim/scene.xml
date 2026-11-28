@@ -1,0 +1,122 @@
+<!-- BenchMate test bench: a dark work mat, mixed parts packed close together (one stacked),
+     a sorting tray, and a slanted "phone" camera. The arm is attached by sim/run_sim.py.
+     World frame = RUA frame: +X forward from the arm base, +Y left, +Z up, table at Z=0. -->
+<mujoco model="benchmate_bench">
+  <visual>
+    <headlight diffuse="0.55 0.55 0.55" ambient="0.35 0.35 0.35" specular="0 0 0"/>
+    <global azimuth="160" elevation="-25"/>
+    <quality shadowsize="2048"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.35 0.4 0.45" rgb2="0.1 0.1 0.12" width="256" height="1536"/>
+    <!-- Speckled dark mat: gives the wrist camera texture to track, like a printed work mat. -->
+    <texture name="mat" type="2d" builtin="flat" rgb1="0.16 0.16 0.17" mark="random"
+             markrgb="0.42 0.42 0.44" random="0.06" width="1024" height="1024"/>
+    <material name="mat" texture="mat" texrepeat="3 3" reflectance="0.02"/>
+    <material name="tray" rgba="0.75 0.78 0.82 1"/>
+    <texture name="marker10" type="2d" file="assets/marker10.png"/>
+    <material name="marker10" texture="marker10" texrepeat="1 1" texuniform="false" reflectance="0"/>
+    <texture name="marker11" type="2d" file="assets/marker11.png"/>
+    <material name="marker11" texture="marker11" texrepeat="1 1" texuniform="false" reflectance="0"/>
+    <texture name="marker12" type="2d" file="assets/marker12.png"/>
+    <material name="marker12" texture="marker12" texrepeat="1 1" texuniform="false" reflectance="0"/>
+    <texture name="marker13" type="2d" file="assets/marker13.png"/>
+    <material name="marker13" texture="marker13" texrepeat="1 1" texuniform="false" reflectance="0"/>
+  </asset>
+
+  <default>
+    <default class="hand">
+      <geom rgba="0.74 0.52 0.40 1" condim="4" friction="1.2 0.02 0.002"/>
+    </default>
+    <default class="part">
+      <geom condim="4" friction="1.2 0.02 0.002" solref="0.004 1" density="600"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <light pos="0.2 0 1.2" dir="0 0 -1" directional="true" diffuse="0.6 0.6 0.6" castshadow="true"/>
+    <light pos="0.6 -0.4 0.8" dir="-0.5 0.4 -0.8" diffuse="0.3 0.3 0.3" castshadow="false"/>
+    <geom name="floor" size="0 0 0.05" type="plane" material="mat"/>
+
+    <!-- Phone on a stand at the human's side, looking back at the bench at ~45 degrees. -->
+    <camera name="overhead" pos="0.58 -0.20 0.38" fovy="50"
+            xyaxes="0.5547 0.8321 0 -0.5756 0.3838 0.7221"/>
+
+    <!-- Flat ArUco markers (4 x 4 cm marker, white border) that map the scene camera. -->
+    <geom name="marker10" type="plane" size="0.0267 0.0267 0.001" material="marker10"
+          pos="0.165 0.115 0.0004" euler="0 0 -90" contype="0" conaffinity="0"/>
+    <geom name="marker11" type="plane" size="0.0267 0.0267 0.001" material="marker11"
+          pos="0.345 0.115 0.0004" euler="0 0 -90" contype="0" conaffinity="0"/>
+    <geom name="marker12" type="plane" size="0.0267 0.0267 0.001" material="marker12"
+          pos="0.345 -0.135 0.0004" euler="0 0 -90" contype="0" conaffinity="0"/>
+    <geom name="marker13" type="plane" size="0.0267 0.0267 0.001" material="marker13"
+          pos="0.165 -0.115 0.0004" euler="0 0 -90" contype="0" conaffinity="0"/>
+
+
+
+    <!-- Stand-in for an open hand: a skin-coloured curved bowl held rigidly in the air (a
+         mocap body: nothing moves it but sim/run_sim.py). Off-stage until a test places it. -->
+    <body name="hand" mocap="true" pos="1.5 0 0">
+      <geom class="hand" type="cylinder" size="0.032 0.005" pos="0 0 0.005"/>
+      <geom class="hand" type="box" size="0.003 0.010 0.012" pos="0.0360 0.0000 0.012" quat="0.9397 -0.0000 0.3420 0.0000"/>
+      <geom class="hand" type="box" size="0.003 0.010 0.012" pos="0.0312 0.0180 0.012" quat="0.9077 -0.0885 0.3304 0.2432"/>
+      <geom class="hand" type="box" size="0.003 0.010 0.012" pos="0.0180 0.0312 0.012" quat="0.8138 -0.1710 0.2962 0.4698"/>
+      <geom class="hand" type="box" size="0.003 0.010 0.012" pos="0.0000 0.0360 0.012" quat="0.6645 -0.2418 0.2418 0.6645"/>
+      <geom class="hand" type="box" size="0.003 0.010 0.012" pos="-0.0180 0.0312 0.012" quat="0.4698 -0.2962 0.1710 0.8138"/>
+      <geom class="hand" type="box" size="0.003 0.010 0.012" pos="-0.0312 0.0180 0.012" quat="0.2432 -0.3304 0.0885 0.9077"/>
+      <geom class="hand" type="box" size="0.003 0.010 0.012" pos="-0.0360 0.0000 0.012" quat="0.0000 -0.3420 0.0000 0.9397"/>
+      <geom class="hand" type="box" size="0.003 0.010 0.012" pos="-0.0312 -0.0180 0.012" quat="-0.2432 -0.3304 -0.0885 0.9077"/>
+      <geom class="hand" type="box" size="0.003 0.010 0.012" pos="-0.0180 -0.0312 0.012" quat="-0.4698 -0.2962 -0.1710 0.8138"/>
+      <geom class="hand" type="box" size="0.003 0.010 0.012" pos="-0.0000 -0.0360 0.012" quat="-0.6645 -0.2418 -0.2418 0.6645"/>
+      <geom class="hand" type="box" size="0.003 0.010 0.012" pos="0.0180 -0.0312 0.012" quat="-0.8138 -0.1710 -0.2962 0.4698"/>
+      <geom class="hand" type="box" size="0.003 0.010 0.012" pos="0.0312 -0.0180 0.012" quat="-0.9077 -0.0885 -0.3304 0.2432"/>
+    </body>
+
+    <!-- Sorting trays (back-left of the arm): 76 x 66 mm, rim 24 mm. -->
+    <body name="bin_motors" pos="0.11 0.19 0">
+      <geom type="box" size="0.038 0.033 0.002" pos="0 0 0.002" material="tray"/>
+      <geom type="box" size="0.038 0.002 0.012" pos="0 0.031 0.012" material="tray"/>
+      <geom type="box" size="0.038 0.002 0.012" pos="0 -0.031 0.012" material="tray"/>
+      <geom type="box" size="0.002 0.033 0.012" pos="0.036 0 0.012" material="tray"/>
+      <geom type="box" size="0.002 0.033 0.012" pos="-0.036 0 0.012" material="tray"/>
+    </body>
+    <body name="bin_wheels" pos="0.2 0.19 0">
+      <geom type="box" size="0.038 0.033 0.002" pos="0 0 0.002" material="tray"/>
+      <geom type="box" size="0.038 0.002 0.012" pos="0 0.031 0.012" material="tray"/>
+      <geom type="box" size="0.038 0.002 0.012" pos="0 -0.031 0.012" material="tray"/>
+      <geom type="box" size="0.002 0.033 0.012" pos="0.036 0 0.012" material="tray"/>
+      <geom type="box" size="0.002 0.033 0.012" pos="-0.036 0 0.012" material="tray"/>
+    </body>
+    <body name="bin_tools" pos="0.29 0.19 0">
+      <geom type="box" size="0.038 0.033 0.002" pos="0 0 0.002" material="tray"/>
+      <geom type="box" size="0.038 0.002 0.012" pos="0 0.031 0.012" material="tray"/>
+      <geom type="box" size="0.038 0.002 0.012" pos="0 -0.031 0.012" material="tray"/>
+      <geom type="box" size="0.002 0.033 0.012" pos="0.036 0 0.012" material="tray"/>
+      <geom type="box" size="0.002 0.033 0.012" pos="-0.036 0 0.012" material="tray"/>
+    </body>
+
+    <!-- Parts on the input mat, ~4-5 cm apart. Each has a distinct colour so tests can name
+         a target without Gemini. -->
+    <body name="yellow_motor" pos="0.26 0.085 0.0125" euler="0 0 30">
+      <freejoint/>
+      <geom class="part" type="box" size="0.0225 0.011 0.0125" rgba="0.95 0.8 0.1 1"/>
+    </body>
+    <body name="blue_wheel" pos="0.30 0.035 0.013">
+      <freejoint/>
+      <geom class="part" type="cylinder" size="0.021 0.013" rgba="0.15 0.35 0.9 1"/>
+    </body>
+    <body name="cyan_base" pos="0.31 -0.065 0.01">
+      <freejoint/>
+      <geom class="part" type="box" size="0.024 0.024 0.01" rgba="0.1 0.8 0.85 1"/>
+    </body>
+    <body name="magenta_cube" pos="0.31 -0.065 0.0325" euler="0 0 20">
+      <freejoint/>
+      <geom class="part" type="box" size="0.0125 0.0125 0.0125" rgba="0.9 0.2 0.75 1"/>
+    </body>
+    <body name="red_ball" pos="0.22 0.045 0.016">
+      <freejoint/>
+      <geom class="part" type="sphere" size="0.016" rgba="0.9 0.15 0.15 1"/>
+    </body>
+  </worldbody>
+</mujoco>

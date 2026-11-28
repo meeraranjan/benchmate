@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>BenchMate sim - live cameras</title>
+<style>
+  body { margin: 0; padding: 16px; background: #111; color: #ddd; font: 14px system-ui; }
+  main { display: flex; flex-wrap: wrap; gap: 12px; }
+  figure { margin: 0; flex: 1 1 420px; } img { width: 100%; border: 1px solid #333; }
+</style>
+<main></main>
+<script>
+  // ?station=http://127.0.0.1:8792&cameras=sim_overview,sim_overhead,sim_wrist
+  const query = new URLSearchParams(location.search);
+  const station = query.get("station") || "http://127.0.0.1:8792";
+  const names = (query.get("cameras") || "sim_overview,sim_overhead,sim_wrist").split(",");
+  for (const name of names) {
+    const figure = document.createElement("figure");
+    const image = new Image();
+    const label = document.createElement("figcaption");
+    figure.append(label, image);
+    document.querySelector("main").append(figure);
+    const next = () => { image.src = `${station}/cameras/${name}?t=${Date.now()}`; };
+    image.onload = () => { label.textContent = name; setTimeout(next, 150); };
+    image.onerror = () => { label.textContent = `${name} (no frame, is the sim up?)`; setTimeout(next, 1000); };
+    next();
+  }
+</script>

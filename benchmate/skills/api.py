@@ -39,6 +39,8 @@ ROOT = Path(__file__).resolve().parents[1]
 JAW_SPARE, JAW_GAP_MIN, JAW_GAP_MAX = 12, 20, 65  # mm
 GRIP_BELOW_TOP, GRIP_MIN_Z = 0.004, 0.012  # metres
 HELD_OPENING = (0.03, 0.35)  # jaw opening after closing on a part
+# Assumed part heights (metres) for picking from the model's box when colour finds nothing.
+BOX_PICK_HEIGHT = {"plug": 0.028, "default": 0.020}
 JOG_MAX_MM, JOG_MAX_DEG, JOG_MIN_Z = 80.0, 45.0, 0.03  # per jog call
 LOOK_AROUND_Y = (0.12, 0.0, -0.12)  # metres: left, centre, right of the work area
 
@@ -120,7 +122,16 @@ class BenchMate:
         if isinstance(pixel, SkillResult):
             return pixel
         if isinstance(self.scene, CalibratedScene) and self.calibration is not None:
-            result = await self._assisted_pick(pixel)
+            try:
+                result = await self._assisted_pick(pixel)
+            except ValueError as error:
+                # Colour measuring found nothing (a white plug on the white sheet): use the
+                # model's box instead, if it gave one.
+                box = target.get("box_2d") if isinstance(target, dict) else None
+                if box is None:
+                    return self._result(False, f"could not see a part there: {error}")
+                self.log(f"pick: {error}; picking from the box instead")
+                result = await self._box_pick(box, label)
         elif isinstance(self.scene, CalibratedScene):
             result = await pick_from_scene(
                 self.arm, self.scene, pixel, calibration=self.calibration, log=self.log
@@ -135,6 +146,60 @@ class BenchMate:
             size = f" ({part['width_mm']} x {part['length_mm']} mm)" if part else ""
             detail = f"picked {self.held_label}{size} {where}"
         return self._result(result.success, detail, part)
+
+    async def _box_pick(self, box: list[float], label: str | None) -> PickResult:
+        """Pick from the model's box alone, for parts with no clear colour.
+
+        Centre and size from the box on the table (the phone calibration), jaws across its
+        narrow side, an assumed height per kind (BOX_PICK_HEIGHT); then as _assisted_pick:
+        narrow the jaws in the air, lower to just below the top, close, lift, check the grip.
+        """
+        from skills.assist import Assist
+        from skills.grasp_plan import jaw_opening
+
+        image = await self.scene_frame()
+        height_px, width_px = image.shape[:2]
+        ymin, xmin, ymax, xmax = (float(v) / 1000 for v in box)
+        corners = [(xmin * width_px, ymin * height_px), (xmax * width_px, ymin * height_px),
+                   (xmax * width_px, ymax * height_px), (xmin * width_px, ymax * height_px)]
+        kind = (label or "").split("_", 1)[0]
+        top = BOX_PICK_HEIGHT.get(kind, BOX_PICK_HEIGHT["default"])
+        from skills.handover import on_plane, scene_ray
+
+        table = np.array([on_plane(*scene_ray(self.scene, c), top / 2)[:2] for c in corners])
+        centre = table.mean(axis=0)
+        across_x = np.linalg.norm((table[1] + table[2]) / 2 - (table[0] + table[3]) / 2)  # image-x sides
+        across_y = np.linalg.norm((table[2] + table[3]) / 2 - (table[0] + table[1]) / 2)
+        if across_x <= across_y:  # jaws close along the narrow direction
+            axis = (table[1] + table[2]) / 2 - (table[0] + table[3]) / 2
+        else:
+            axis = (table[2] + table[3]) / 2 - (table[0] + table[1]) / 2
+        width = min(across_x, across_y)
+        yaw = math.atan2(axis[1], axis[0])
+        gap = min(JAW_GAP_MAX, max(JAW_GAP_MIN, width * 1000 + JAW_SPARE)) / 1000
+        grip_z = max(GRIP_MIN_Z, top - GRIP_BELOW_TOP)
+        self.log(f"box pick: {kind or 'part'} at ({centre[0] * 1000:.0f}, {centre[1] * 1000:.0f}) mm,"
+                 f" {width * 1000:.0f} mm across, top ~{top * 1000:.0f} mm (assumed); jaws {gap * 1000:.0f} mm,"
+                 f" grip at {grip_z * 1000:.0f} mm")
+        assist = Assist(self.arm, self.scene, self.calibration, bins_file=ROOT / "config/bins.json", log=self.log)
+        await self.arm.lift()
+        status = await assist.goto(float(centre[0]), float(centre[1]), 0.08, yaw)
+        if not status.startswith("ok"):
+            status = await assist.goto(float(centre[0]), float(centre[1]), 0.08, yaw + math.pi / 2)
+            if not status.startswith("ok"):
+                return PickResult(False, f"could not get above the part: {status}")
+        await self.arm.gripper(jaw_opening(gap))
+        here = await self.arm.pose()
+        status = await assist.goto(here.x, here.y, grip_z, here.yaw, here.tilt)
+        if not status.startswith("ok"):
+            await self.arm.lift()
+            return PickResult(False, f"could not lower to the grip height: {status}")
+        grabbed = await assist.grab()
+        opening = grabbed.get("opening") or 0.0
+        if not HELD_OPENING[0] < opening < HELD_OPENING[1]:
+            await self.arm.open(0.5)
+            return PickResult(False, f"jaws closed on nothing (opening {opening:.2f})")
+        return PickResult(True, "holding", None, grip_z)
 
     async def _assisted_pick(self, pixel: tuple[float, float]) -> PickResult:
         """skills/assist.py's steps, run in code: the model only points at the part.
@@ -245,6 +310,46 @@ class BenchMate:
         # Left of the robot first, so the strip reads left-to-right as seen from the base.
         self.last_view = np.hstack(views)
         return self._result(True, f"looked around the work area from {len(views)} poses; the wrist view is attached")
+
+    async def hold_board(self, tilt_deg: float = 45) -> SkillResult:
+        """Take the board the person offers by its edge and hold it tilted `tilt_deg`, the
+        gripped edge (away from the person) high. skills/board.py."""
+        from skills import board
+
+        if self.held:
+            return self._result(False, "already holding a part; put it away first")
+        if not isinstance(self.scene, CalibratedScene):
+            return self._result(False, "holding a board needs the calibrated scene camera")
+        await self.look_around()
+        view, self.last_view = self.last_view, None
+        await self.survey()
+        where = await board.find_board(self.scene, await self.scene_frame(), view)
+        if where is None:
+            return self._result(False, "board: not found; hold it up near the arm")
+        self.log(f"board: near ({where[0] * 1000:.0f}, {where[1] * 1000:.0f}) mm")
+        if not await board.present_gripper(self.arm, where, tilt_deg, self.log):
+            await self.arm.home()
+            return self._result(False, "board: cannot reach it; bring it closer to the arm")
+        status = await board.wait_and_grip(self.arm, self.log)
+        if status != "held":
+            await self.arm.open(0.5)
+            await self.arm.home()
+            return self._result(False, f"board: {status}")
+        self.held_board = True
+        held = await board.tilt_to(self.arm, where, tilt_deg, self.log)
+        note = "" if abs(held - tilt_deg) < 3 else f" ({tilt_deg:.0f} is out of reach there)"
+        return self._result(True, f"holding the board at {held:.0f} degrees{note}")
+
+    async def set_down(self) -> SkillResult:
+        """Let go of the board (the person takes it back), back away and park."""
+        await self.arm.open(1.0)
+        await asyncio.sleep(1.0)
+        here = await self.arm.pose()
+        await self.arm.move_to(here.x - 0.05 * math.cos(math.atan2(here.y, here.x)),
+                               here.y - 0.05 * math.sin(math.atan2(here.y, here.x)), here.z + 0.03, here.yaw)
+        self.held_board = False
+        await self.arm.home()
+        return self._result(True, "let go of the board")
 
     async def survey(self) -> SkillResult:
         """Rise to the high look pose over the work area (clears the phone's view, and the

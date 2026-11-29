@@ -115,7 +115,7 @@ The person's build zone is off-limits: never pick or put anything there.
 Each turn you get the current state, one overhead scene image, and must decide the next step
 for the TOP task frame by calling tools.
 
-- Sorting: motor -> bin "motors", wheel -> bin "wheels", tool -> bin "tools". Pick one unsorted
+- Sorting: motor -> bin "motors", plug -> bin "plugs", anything else (wheel, tool) -> bin "misc". Pick one unsorted
   part per turn; placing a picked part is handled for you.
 - Pick targets: give target as {"box_2d": [ymin, xmin, ymax, xmax]} (0-1000) taken from the image
   you were just shown, and label = the part's inventory id (e.g. motor_01). Always set label.
@@ -450,10 +450,11 @@ DETECT_PROMPT = (
     "white sheet (on the wooden desk), parts inside bins, hands, the robot arm, cables and boards. For each part give its kind and a tight box_2d [ymin, xmin, ymax, xmax] on a 0-1000 scale."
 )
 DETECT_WRIST_NOTE = (
-    "The FIRST image is the fixed overhead camera; the SECOND is the robot's wrist camera, looking "
-    "down at the table from above (its white fingers at the bottom). Use the second image to tell "
-    "loose parts on the table from parts already inside a bin (bowl), but give every box_2d on the "
-    "FIRST image."
+    "The FIRST image is the fixed overhead camera; the SECOND is the robot's wrist camera looking "
+    "around the work area from above: three panels side by side (left, centre, right of the work "
+    "area), the white fingers at the bottom of each. Use the second image to find parts the "
+    "overhead camera misses and to tell loose parts on the table from parts already inside a bin "
+    "(bowl), but give every box_2d on the FIRST image."
 )
 DETECT_SCHEMA = {
     "type": "object",

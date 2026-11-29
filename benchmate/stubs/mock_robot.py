@@ -70,7 +70,7 @@ class MockBenchMate:
         self.random = random.Random(seed)
         self.log = log
         self.items = default_items()
-        self.bin_pixels = {"motors": (110, 90), "wheels": (230, 70), "tools": (350, 60)}
+        self.bin_pixels = {"motors": (110, 90), "plugs": (230, 70), "misc": (350, 60)}
         self.hand_pixel: tuple[float, float] | None = (520, 330)
         self.held: MockItem | None = None
         self.held_label: str | None = None
@@ -181,6 +181,14 @@ class MockBenchMate:
     async def jog(self, forward_mm: float = 0, left_mm: float = 0, up_mm: float = 0, turn_deg: float = 0) -> SkillResult:
         await self._work(f"jog {forward_mm} {left_mm} {up_mm} {turn_deg}")
         return self._result(True, "jogged; tool at (190, 0, 75) mm")
+
+    async def hold_board(self, tilt_deg: float = 45) -> SkillResult:
+        await self._work(f"hold board at {tilt_deg}")
+        return self._result(True, f"holding the board at {tilt_deg:.0f} degrees")
+
+    async def set_down(self) -> SkillResult:
+        await self._work("let go of the board")
+        return self._result(True, "let go of the board")
 
     async def look_around(self) -> SkillResult:
         await self._work("look around")

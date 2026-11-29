@@ -533,7 +533,8 @@ class Orchestrator:
         # The gate skips every hand check while handover is on (§5.9), so keep it to the hand-over
         # itself: deliver_to_hand always runs with the part already held (see _split_delivery).
         # HOLD_BOARD turns it on only while the arm holds still and waits (see _after_result).
-        handover = name == "deliver_to_hand"
+        # The person's hand is expected right at the arm: giving them a part, or offering a board.
+        handover = name in ("deliver_to_hand", "hold_board", "set_down")
         async with self.bench_lock:
             self._skill_running = name
             if handover:
@@ -546,7 +547,8 @@ class Orchestrator:
                 # the question that follows says what to do, so retries don't repeat this.
                 frame.cursor["hand_prompted"] = True
                 self.stack.update(frame)
-                self._say("Hold your open hand out now, palm up and still.")
+                self._say("Hold the board up near me and slide its edge between my open fingers."
+                          if name == "hold_board" else "Hold your open hand out now, palm up and still.")
             try:
                 result = await self._call_tool(name, args)
             except Exception as error:  # skills shouldn't raise; if one does, it's a failed step
@@ -606,6 +608,8 @@ class Orchestrator:
                     if sort is not frame:
                         self.stack.update(sort)
                 self.metrics["parts_sorted"] += 1
+                # Look around and update the inventory before the next pick (next safe moment).
+                self._refresh_requested = self._refresh_requested or "after sorting a part"
             if frame.kind == "DELIVER_PART" and name == "deliver_to_hand":
                 self.stack.update(frame)
                 self._pop("done")
@@ -853,7 +857,7 @@ class Orchestrator:
         self.safety.set_handover(off)
 
     def _pop(self, status: str) -> TaskFrame | None:
-        if self._handover_active and (top := self.stack.top()) is not None and top.kind == "DELIVER_PART":
+        if self._handover_active and (top := self.stack.top()) is not None and top.kind in ("DELIVER_PART", "HOLD_BOARD"):
             self._handover_gate(False)
         frame = self.stack.pop(status)
         if frame is not None and status == "done":
@@ -931,15 +935,23 @@ class Orchestrator:
         return encode_scene(view, self.image_max_px, self.image_quality)
 
     async def _survey(self) -> tuple[bytes | None, bytes | None]:
-        """Rise to the high look pose (out of the phone's view), then the scene image and the
-        wrist camera's view from above, for detection. Motion still obeys the gate."""
+        """Look around the work area with the wrist camera (left, centre, right, stitched), then
+        rise to the centre look pose (out of the phone's view) for the scene image. Used before
+        the work split (turn 0) and by every re-check. Motion still obeys the gate."""
         wrist = None
         if self.planner.needs_image and hasattr(self.bench, "survey") and not self.bench.holding:
             try:
                 async with self.bench_lock:
+                    if hasattr(self.bench, "look_around"):
+                        looked = await self.bench.look_around()
+                        view, self.bench.last_view = self.bench.last_view, None  # not for the planner too
+                        if looked.success and view is not None:
+                            wrist = await asyncio.to_thread(encode_scene, view, self.image_max_px, self.image_quality)
+                        self._log("info", f"looked around: {looked.detail}")
                     await self.bench.survey()
-                frame = await self.bench.wrist_frame()
-                wrist = await asyncio.to_thread(encode_scene, frame, self.image_max_px, self.image_quality)
+                if wrist is None:
+                    frame = await self.bench.wrist_frame()
+                    wrist = await asyncio.to_thread(encode_scene, frame, self.image_max_px, self.image_quality)
             except Exception as error:
                 self._log("warn", f"survey: {error}")
         return await self._scene_jpeg(), wrist

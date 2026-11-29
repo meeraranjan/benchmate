@@ -246,6 +246,22 @@ def create_app(bridge: Bridge, bus: EventBus) -> FastAPI:
             raise api_error(500, "tts_failed", str(exc))
         return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
+    # ---- speech to text for browsers without the Web Speech API (app/api/stt.py) ----------
+
+    @app.post("/stt")
+    async def stt(request: Request) -> dict:
+        from app.api.stt import transcribe
+
+        audio = await request.body()
+        if not audio:
+            raise api_error(400, "no_audio", "empty recording")
+        mime = (request.headers.get("content-type") or "audio/webm").split(";")[0].strip()
+        try:
+            return {"text": await transcribe(audio, mime)}
+        except Exception as exc:
+            publish_error(f"stt failed: {exc!r}")
+            raise api_error(502, "stt_failed", str(exc))
+
     # ---- reads --------------------------------------------------------------------------
 
     @app.get("/state")

@@ -251,6 +251,91 @@ document.addEventListener("DOMContentLoaded", () => voiceStatus.render());
   const bm = () => window.benchmate || {};
   if (!mic || !input) return;
 
+  // Chromium has the Web Speech API but no Google speech keys, so it fails ("network");
+  // Firefox has none. There, record the clip and let the server transcribe it (POST /stt).
+  const brands = (navigator.userAgentData && navigator.userAgentData.brands) || [];
+  const realChrome = brands.some((b) => /Google Chrome|Microsoft Edge/.test(b.brand));
+  let forceServer = false;
+  try { forceServer = localStorage.getItem("bm-stt") === "server"; } catch {}
+  if ((!SR || !realChrome || forceServer) && window.MediaRecorder && navigator.mediaDevices) {
+    serverPushToTalk();
+    return;
+  }
+
+  function serverPushToTalk() {
+    voiceStatus.set({ stt: true });
+    mic.title = "Hold to talk (or hold Space): transcribed on the server";
+    let recorder = null, chunks = [], held = false, streamP = null, savedDraft = "";
+    const getStream = () => (streamP = streamP || navigator.mediaDevices.getUserMedia({ audio: true }));
+    const setLive = (on) => {
+      voiceStatus.set({ listening: on });
+      mic.classList.toggle("live", on);
+      mic.setAttribute("aria-pressed", on ? "true" : "false");
+      input.classList.toggle("listening", on);
+    };
+    async function start() {
+      if (held) return;
+      held = true;
+      window.benchmateVoice?.cancel();
+      window.benchmateVoice?.enable();
+      savedDraft = input.value;
+      input.placeholder = "Listening…";
+      try {
+        const stream = await getStream();
+        if (!held) return;  // released before the mic opened
+        chunks = [];
+        recorder = new MediaRecorder(stream);
+        recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+        recorder.onstop = () => send(new Blob(chunks, { type: recorder.mimeType || "audio/webm" }));
+        recorder.start();
+        setLive(true);
+      } catch (err) {
+        held = false; streamP = null;
+        input.placeholder = "Type a command… (e.g. pass me a wheel)";
+        bm().toast?.("Microphone blocked or missing: allow it in the address bar, then try again.");
+      }
+    }
+    function end() {
+      if (!held) return;
+      held = false;
+      setLive(false);
+      if (recorder && recorder.state === "recording") recorder.stop();
+    }
+    async function send(blob) {
+      recorder = null;
+      if (blob.size < 2000) { input.placeholder = "Type a command… (e.g. pass me a wheel)"; return; }  // a tap
+      input.placeholder = "Transcribing…";
+      try {
+        const r = await fetch("/stt", { method: "POST", headers: { "Content-Type": blob.type }, body: blob });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.detail || data.message || r.statusText);
+        const text = (data.text || "").trim();
+        input.placeholder = "Type a command… (e.g. pass me a wheel)";
+        if (!text) { bm().toast?.("Didn't catch that."); return; }
+        input.value = "";
+        bm().sendCommand?.(text, "voice").catch(() => { input.value = text; });
+      } catch (err) {
+        input.placeholder = "Type a command… (e.g. pass me a wheel)";
+        input.value = savedDraft;
+        bm().toast?.(`Speech not understood: ${err.message}`);
+      }
+    }
+    mic.addEventListener("pointerdown", (ev) => { ev.preventDefault(); mic.setPointerCapture?.(ev.pointerId); start(); });
+    mic.addEventListener("pointerup", () => end());
+    mic.addEventListener("pointercancel", () => end());
+    mic.addEventListener("contextmenu", (ev) => ev.preventDefault());
+    const typing = () => {
+      const a = document.activeElement;
+      return a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "BUTTON" || a.isContentEditable);
+    };
+    document.addEventListener("keydown", (ev) => {
+      if (ev.code !== "Space" || ev.repeat || typing()) return;
+      ev.preventDefault(); start();
+    });
+    document.addEventListener("keyup", (ev) => { if (ev.code === "Space" && held) { ev.preventDefault(); end(); } });
+    window.addEventListener("blur", () => end());
+  }
+
   if (!SR) {
     voiceStatus.set({ stt: false });
     mic.disabled = true;

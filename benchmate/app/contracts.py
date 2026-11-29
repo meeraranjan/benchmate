@@ -34,7 +34,7 @@ class Phase(StrEnum):
 # ---- inventory (memory stream B) ------------------------------------------------------
 
 ItemKind = Literal["motor", "wheel", "tool"]
-KIND_TO_BIN: dict[str, str] = {"motor": "motors", "wheel": "wheels", "tool": "tools"}
+KIND_TO_BIN: dict[str, str] = {"motor": "motors", "plug": "plugs", "wheel": "misc", "tool": "misc"}
 
 # status is one of: "unsorted", "sorted:<bin>", "held_by_gripper", "handed_to_human",
 # "taken_by_human", "missing"

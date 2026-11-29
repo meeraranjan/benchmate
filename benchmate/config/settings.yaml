@@ -20,7 +20,7 @@ safety:                    # W2's gate (AGENTS.md §5.9): moving bubbles, fixed 
 world:                     # keeping the inventory up to date (AGENTS.md §5.8)
   refresh_s: 20            # re-check the table this often while sorting (between moves, gripper empty); 0 = off
   refresh_idle_s: 60       # and this often once everything is sorted (new parts restart sorting); 0 = off
-kinds: {motor: motors, wheel: wheels, tool: tools}
+kinds: {motor: motors, plug: plugs, wheel: misc, tool: misc}
 demo: {max_items: 5}
 
 # Gemini spend guards (we have ~$50 of credit in total, shared by the team).

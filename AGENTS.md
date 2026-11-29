@@ -172,7 +172,7 @@ checkpoint (§8). Keep PRs small, and merge your own once tests pass.
 - **Item ids:** `<kind>_<NN>` (`motor_01`, `wheel_02`, `tool_01`). WorldState assigns them, and
   an id is never reused within a session. Pass the id as `label=` to `pick`/`deliver`; it comes
   back as `holding`.
-- **Kinds and bins:** `motor → motors`, `wheel → wheels`, `tool → tools` (`KIND_TO_BIN`). The
+- **Kinds and bins:** `motor → motors`, `plug → plugs`, `wheel → misc`, `tool → misc` (`KIND_TO_BIN`). The
   real bins **must** be mapped with exactly these names (`scripts/map_scene.py bins`).
 
 ### 5.2 Robot interface (exists, `skills/api.py`; the mock is identical)
@@ -268,7 +268,7 @@ class Phase(StrEnum):
 # ---- inventory (memory stream B) ------------------------------------------------------
 
 ItemKind = Literal["motor", "wheel", "tool"]
-KIND_TO_BIN: dict[str, str] = {"motor": "motors", "wheel": "wheels", "tool": "tools"}
+KIND_TO_BIN: dict[str, str] = {"motor": "motors", "plug": "plugs", "wheel": "misc", "tool": "misc"}
 
 # status is one of: "unsorted", "sorted:<bin>", "held_by_gripper", "handed_to_human",
 # "taken_by_human", "missing"
@@ -771,7 +771,7 @@ response = await client.aio.models.generate_content(model=settings["model"], con
 
 - **Role:** a workbench partner. The person's build zone is off-limits.
 - **Targets:** give pick targets as `box_2d` from the image just shown; label = inventory id.
-- **Sort mapping:** motor → motors, wheel → wheels, tool → tools.
+- **Sort mapping:** motor → motors, plug → plugs, wheel and tool → misc.
 - **Requests and interrupts:**
   - Handle new user requests by pushing a task.
   - For DELIVER_PART, `pick_part` the requested part; handing it over is done in code.

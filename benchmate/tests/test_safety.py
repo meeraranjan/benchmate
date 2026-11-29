@@ -334,3 +334,42 @@ async def test_run_loop_trips_and_clears_with_moving_arm(tmp_path):
     assert states == ["trip", "clear"]
     assert world.needs_reconcile is True
     assert safety_events(bus)[0].payload["reason"] == "hand near arm"
+
+
+# ---- hand detection unavailable: log once, keep running ------------------------------------
+
+
+def detection_errors(bus: EventBus):
+    return [e for e in bus.recent(500, types={EventType.LOG})
+            if e.payload["level"] == "error" and "NO HAND DETECTION" in e.payload["text"]]
+
+
+async def run_briefly(gate, seconds=0.15):
+    runner = asyncio.create_task(gate.run())
+    await asyncio.sleep(seconds)
+    gate.stop()
+    await runner
+
+
+async def test_missing_model_logs_once_and_skips_detection(tmp_path):
+    gate, bench, bus, _ = make_gate(tmp_path, hand_model=str(tmp_path / "nope.task"))
+    await run_briefly(gate)                         # ~7 frames at 50 fps
+    assert len(detection_errors(bus)) == 1
+    assert "FileNotFoundError" in gate.detection_error
+    assert not any(e.payload["level"] == "error" and "frame skipped" in e.payload["text"]
+                   for e in bus.recent(500, types={EventType.LOG}))
+    jpeg = gate.latest_jpeg()                       # the overlay still renders
+    assert jpeg is not None and jpeg[:2] == b"\xff\xd8"
+    gate.inject(True)                               # and inject() still works
+    await asyncio.sleep(0.02)
+    assert bench.motion_held is True
+
+
+async def test_hand_tracker_import_failure_logs_once(tmp_path, monkeypatch):
+    model = tmp_path / "hand_landmarker.task"
+    model.write_bytes(b"not a real model")
+    monkeypatch.setitem(__import__("sys").modules, "skills.hand_tracker", None)   # import fails
+    gate, _, bus, _ = make_gate(tmp_path, hand_model=str(model))
+    await run_briefly(gate)
+    assert len(detection_errors(bus)) == 1
+    assert "ModuleNotFoundError" in gate.detection_error or "ImportError" in gate.detection_error

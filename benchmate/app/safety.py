@@ -159,6 +159,7 @@ class SafetyGate:
         self._last_hits: list[bool] = []                             # which hands tripped
         self._last_tripping = False
         self._tracker = None                  # skills.hand_tracker.HandTracker, built lazily
+        self.detection_error: str | None = None   # set once if hand detection can't start
         self._capture: cv2.VideoCapture | None = None
         self._trip_run = 0                    # consecutive tripping frames (trip hysteresis)
         self._last_trip_ts = 0.0              # last time a frame tripped (clear hysteresis)
@@ -271,6 +272,7 @@ class SafetyGate:
 
     async def _step(self, frame: np.ndarray) -> None:
         """One real-detection frame: find hands, test the bubbles, apply hysteresis."""
+        await self._ensure_tracker()
         hands = await asyncio.to_thread(self._detect_hands, frame)
         tripping = self._hands_trip(frame, hands)
         self._last_hands = hands
@@ -329,18 +331,31 @@ class SafetyGate:
     # ---- detection and the trip test -----------------------------------------------------
 
     def _detect_hands(self, frame: np.ndarray) -> list[np.ndarray]:
-        """All 21 landmark pixels for each detected hand (up to two). [] if no model yet."""
-        tracker = self._ensure_tracker()
-        if tracker is None:
+        """All 21 landmark pixels for each detected hand (up to two). [] without a tracker."""
+        if self._tracker is None:
             return []
-        return [np.asarray(hand.landmarks, float) for hand in tracker.detect(frame)]
+        return [np.asarray(hand.landmarks, float) for hand in self._tracker.detect(frame)]
 
-    def _ensure_tracker(self):
-        if self._tracker is None and self.hand_model and Path(self.hand_model).is_file():
-            from skills.hand_tracker import HandTracker  # lazy: tests using inject() need no model
+    async def _ensure_tracker(self) -> None:
+        """Build the HandTracker once. If it can't be built (skills/hand_tracker.py not merged,
+        mediapipe broken, model file missing), log it ONCE and run without hand detection; the
+        overlay says so. The model loads in a thread; the log is published here, on the loop."""
+        if self._tracker is not None or self.detection_error is not None:
+            return
+        try:
+            self._tracker = await asyncio.to_thread(self._build_tracker)
+        except Exception as exc:
+            self.detection_error = f"{type(exc).__name__}: {exc}"
+            self._log("error", f"NO HAND DETECTION: {self.detection_error}. "
+                               "The gate only reacts to inject() until this is fixed and the app restarts.")
 
-            self._tracker = HandTracker(model=Path(self.hand_model), max_hands=2, video=True)
-        return self._tracker
+    def _build_tracker(self):
+        model = Path(self.hand_model) if self.hand_model else None
+        if model is None or not model.is_file():
+            raise FileNotFoundError(f"hand model {self.hand_model!r} not found (scripts/get_hand_model.sh)")
+        from skills.hand_tracker import HandTracker  # lazy: only W1's branch has it until merged
+
+        return HandTracker(model=model, max_hands=2, video=True)
 
     def _hands_trip(self, frame: np.ndarray, hands: list[np.ndarray]) -> bool:
         """True if a hand is near the arm: bubble overlap, or arm_zone when state is stale."""
@@ -459,6 +474,8 @@ class SafetyGate:
         sub = "moving bubbles" if self.mode == "bubbles" else "FALLBACK: fixed arm zone"
         cv2.putText(frame, sub, (12, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                     _WHITE if self.mode == "bubbles" else _AMBER, 1)
+        if self.detection_error is not None:
+            cv2.putText(frame, "NO HAND DETECTION", (12, 74), cv2.FONT_HERSHEY_SIMPLEX, 0.6, _RED, 2)
 
 
 # ---- webcam demo ( uv run python -m app.safety --source local:0 ) -------------------------

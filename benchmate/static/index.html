@@ -44,6 +44,8 @@
   #estop:hover { background: var(--danger-2); }
   #estop kbd { font: 11px var(--mono); opacity: .75; margin-left: 6px; }
 
+  #tts.on { color: var(--accent); border-color: var(--accent); }
+  #tts.speaking { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent); }
   #banner { display: none; background: var(--danger); color: #fff; padding: 8px 16px; font-weight: 600; }
   #banner.show { display: block; }
 
@@ -54,46 +56,53 @@
 
   /* ---- plan and memory (orchestrator state) ---- */
   .scroll { overflow-y: auto; min-height: 0; }
-  .plan { padding: 8px 12px; font: 12.5px/1.5 var(--mono); }
+  .plan { padding: 8px 12px; font: 12.5px/1.5 var(--mono); overflow-wrap: anywhere; min-width: 0; }
+  .plan .meta { display: block; overflow-wrap: anywhere; white-space: normal; }
   .plan .calls { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
-  .call { padding: 2px 7px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel-2); }
+  .call { max-width: 100%; overflow-wrap: anywhere; padding: 2px 7px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel-2); }
   .call.motion { border-color: var(--accent); color: var(--accent); }
   .call.rejected { border-color: var(--danger); color: var(--danger); text-decoration: line-through; }
   .kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; padding: 8px 12px; font: 12.5px var(--mono); }
-  .kv dt { color: var(--muted); } .kv dd { margin: 0; }
-  #stack { padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; }
-  .frame { border: 1px solid var(--line); border-left-width: 3px; border-radius: 8px; padding: 6px 9px;
+  .kv { grid-template-columns: auto minmax(0, 1fr); }
+  .kv dt { color: var(--muted); } .kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  #stack { padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .frame { min-width: 0; overflow-wrap: anywhere; border: 1px solid var(--line); border-left-width: 3px; border-radius: 8px; padding: 6px 9px;
            background: var(--panel-2); font-size: 13px; }
   .frame.active { border-left-color: var(--warn); }
   .frame.waiting_user { border-left-color: var(--accent); }
   .frame.paused, .frame.pending { opacity: .55; }
-  .frame .lbl { font: 600 12.5px var(--mono); }
-  .frame .sub { color: var(--muted); font-size: 12px; }
-  table.inv { width: 100%; border-collapse: collapse; font: 12px var(--mono); }
+  .frame .lbl { font: 600 12.5px var(--mono); word-break: break-word; }
+  .frame .sub { color: var(--muted); font-size: 12px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  table.inv { width: 100%; table-layout: fixed; border-collapse: collapse; font: 12px var(--mono); }
   table.inv th { text-align: left; color: var(--muted); font-weight: 600; padding: 5px 12px; border-bottom: 1px solid var(--line);
                  position: sticky; top: 0; background: var(--panel); }
-  table.inv td { padding: 4px 12px; border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
-  .pill { padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); white-space: nowrap; }
+  table.inv th:nth-child(1), table.inv td:nth-child(1) { width: 24%; }
+  table.inv th:nth-child(2), table.inv td:nth-child(2) { width: 42%; }
+  table.inv td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 4px 12px; border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
+  table.inv tr.flash td { background: color-mix(in srgb, var(--accent) 18%, transparent); transition: background .6s; }
+
+  .pill { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); white-space: nowrap; }
   .pill.sorted { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, transparent); }
   .pill.held_by_gripper { color: var(--accent); border-color: var(--accent); }
   .pill.handed_to_human, .pill.taken_by_human { color: #b58cff; border-color: #b58cff; }
   .pill.missing { color: var(--danger); border-color: var(--danger); }
   .ev.plan .k { color: #e6c86e; }
-  .col { min-height: 0; display: flex; flex-direction: column; gap: 12px; }
-  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+  .col { min-height: 0; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
+  .panel { min-width: 0; overflow: hidden; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
            display: flex; flex-direction: column; min-height: 0; }
   .panel > h2 { margin: 0; padding: 9px 12px; font-size: 12px; font-weight: 600; color: var(--muted);
                 text-transform: uppercase; letter-spacing: .08em; border-bottom: 1px solid var(--line);
-                display: flex; justify-content: space-between; align-items: center; }
+                display: flex; justify-content: space-between; align-items: center; gap: 10px; white-space: nowrap; }
+  .panel > h2 .meta { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 
-  /* ---- video ---- */
-  .video { position: relative; aspect-ratio: 16 / 9; background: #000; border-radius: 0 0 var(--radius) var(--radius);
-           display: grid; place-items: center; color: var(--muted); overflow: hidden; }
-  .video img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  a.btnlink { color: inherit; text-decoration: none; border: 1px solid var(--line); background: var(--panel-2);
+              border-radius: 8px; padding: 7px 12px; white-space: nowrap; }
+  a.btnlink:hover { border-color: var(--muted); }
 
   /* ---- activity stream ---- */
   #activity { flex: 1; overflow-y: auto; padding: 6px 0; font: 12.5px/1.5 var(--mono); }
-  .ev { display: grid; grid-template-columns: 64px 74px 1fr; gap: 8px; padding: 3px 12px; }
+  .ev .m { min-width: 0; overflow-wrap: anywhere; }
+  .ev { display: grid; grid-template-columns: 64px 74px minmax(0, 1fr); gap: 8px; padding: 3px 12px; }
   .ev .t { color: var(--muted); }
   .ev .k { font-weight: 600; }
   .ev.skill .k { color: var(--accent); } .ev.task .k { color: #b58cff; }
@@ -108,7 +117,7 @@
 
   /* ---- chat ---- */
   #chat { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
-  .msg { max-width: 85%; padding: 8px 11px; border-radius: 12px; background: var(--robot); word-wrap: break-word; }
+  .msg { overflow-wrap: anywhere; max-width: 85%; padding: 8px 11px; border-radius: 12px; background: var(--robot); word-wrap: break-word; }
   .msg.user { align-self: flex-end; background: var(--user); border-bottom-right-radius: 4px; }
   .msg.robot { align-self: flex-start; border-bottom-left-radius: 4px; }
   .msg .who { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
@@ -140,6 +149,8 @@
   .quick button.stop { color: var(--warn); border-color: var(--warn); }
 
   /* ---- safety log and safety error popup ---- */
+  button.mini { float: right; padding: 1px 8px; font-size: 11.5px; margin-top: -2px; }
+  button.mini.on { color: var(--warn); border-color: var(--warn); }
   #safetylog { max-height: 190px; overflow-y: auto; padding: 0 12px 8px; font: 11.5px/1.45 var(--mono); }
   .slog { display: grid; grid-template-columns: 58px 1fr auto; gap: 8px; align-items: start; padding: 3px 0;
           border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
@@ -193,6 +204,8 @@
   <span class="meta"><span id="conn" class="dot"></span><span id="connText">connecting</span></span>
   <span class="meta" id="latency" title="Last Gemini call / last reply"></span>
   <span class="spacer"></span>
+  <a class="btnlink" href="/camera" target="benchmate-camera" title="Open the live camera view in its own window">Camera ↗</a>
+  <button id="tts" aria-pressed="false" title="Speak BenchMate's replies aloud">🔈 Voice replies: off</button>
   <button id="reset" title="Start a new task session">Reset</button>
   <button id="resume" title="Continue after a stop, or finish a waiting task">Resume</button>
   <button id="estop" title="Emergency stop (Esc)">EMERGENCY STOP<kbd>Esc</kbd></button>
@@ -201,14 +214,10 @@
 
 <main>
   <section class="col">
-    <div class="panel">
-      <h2>Camera</h2>
-      <div class="video"><span>No video</span><img id="video" alt=""></div>
-    </div>
     <div class="panel" style="flex:1">
       <h2>Live activity <span class="meta" id="evcount"></span></h2>
       <div id="activity"></div>
-      <details class="debug" id="safetyDetails" open><summary>Safety log<span class="n" id="safetyErrCount"></span></summary>
+      <details class="debug" id="safetyDetails" open><summary>Safety log<span class="n" id="safetyErrCount"></span><button type="button" id="fakeHand" class="mini" title="POST /debug/hand: fake a hand in the zone (mock/sim only)">Fake hand: off</button></summary>
         <div id="safetylog"><div class="meta">No safety events yet.</div></div></details>
       <details class="debug"><summary>Debug log</summary><pre id="debuglog"></pre></details>
     </div>
@@ -248,7 +257,7 @@
     <div class="panel" style="flex:1">
       <h2>Inventory · Stream B <span class="meta" id="invMeta"></span></h2>
       <div class="scroll">
-        <table class="inv"><thead><tr><th>id</th><th>status</th><th>box_2d</th></tr></thead>
+        <table class="inv"><thead><tr><th>id</th><th>status</th><th>last change</th></tr></thead>
           <tbody id="inventory"></tbody></table>
       </div>
     </div>
@@ -268,7 +277,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const ui = { chat: $("chat"), activity: $("activity"), debug: $("debuglog") };
-  const S = { seen: new Set(), maxId: 0, safety: {}, phase: null, contractShown: false, events: 0, planNow: null };
+  const S = { seen: new Set(), maxId: 0, safety: {}, phase: null, contractShown: false, events: 0, planNow: null, liveSince: Infinity };
 
   // ---- HTTP ------------------------------------------------------------------------------
   function describe(detail) {
@@ -492,6 +501,20 @@
     if (level === "error") toast(text);
   }
 
+  // ---- spoken replies (voice.js does the speaking) ----------------------------------------
+  function speakEvent(type, p) {
+    const v = window.benchmateVoice; if (!v) return;
+    if (type === "chat" && p.role === "robot" && p.text) v.speak(p.text);
+    else if (type === "question" && !p.resolved && p.text) {
+      const ch = p.choices || [];
+      v.speak(ch.length ? `${p.text} Say ${ch.slice(0, -1).join(", ")}${ch.length > 1 ? " or " : ""}${ch[ch.length - 1]}.` : p.text);
+    } else if (type === "safety") {
+      const say = { trip: "Hand detected. Holding.", estop: "Emergency stop." }[p.state];
+      if (say) v.speak(say, { urgent: true });
+      if (p.error) v.speak("Safety error. Check the screen.", { urgent: true });
+    }
+  }
+
   // ---- planner, task stack and inventory (orchestrator output) -----------------------------
   const MOTION_TOOLS = new Set(["pick_part", "place_in_bin", "deliver_to_hand", "park_arm", "hold_board"]);
 
@@ -536,25 +559,52 @@
     }
   }
 
-  function renderInventory(items) {
+  // Stream B: the snapshot seeds the table; each `inventory` event {item, from, reason} updates
+  // one row in place and highlights it, so a change shows the moment WorldState publishes it.
+  const INV = { items: new Map(), changes: new Map() };  // id -> item, id -> {from, reason, ts}
+  const FLASH_MS = 2500;
+  function setInventory(items) {
+    INV.items = new Map(items.map((it) => [it.id, it]));
+    renderInventory();
+  }
+  function inventoryEvent(p, ts) {
+    const it = p.item; if (!it || !it.id) return;
+    INV.items.set(it.id, it);
+    INV.changes.set(it.id, { from: p.from ?? null, reason: p.reason || it.note || "", ts: ts || Date.now() / 1000 });
+    renderInventory();
+    setTimeout(renderInventory, FLASH_MS + 50);  // drop the highlight
+  }
+  function renderInventory() {
     const body = $("inventory"); body.replaceChildren();
+    const items = [...INV.items.values()];
     const sorted = items.filter((i) => (i.status || "").startsWith("sorted:")).length;
-    $("invMeta").textContent = items.length ? `${sorted}/${items.length} sorted` : "";
+    const away = items.filter((i) => ["taken_by_human", "handed_to_human", "missing"].includes(i.status)).length;
+    $("invMeta").textContent = items.length ? `${sorted}/${items.length - away} sorted${away ? ` · ${away} gone` : ""}` : "";
+    if (!items.length) {
+      const tr = el("tr"); const td = el("td", "meta", "No parts detected yet."); td.colSpan = 3;
+      tr.appendChild(td); body.appendChild(tr); return;
+    }
+    const now = Date.now() / 1000;
     for (const it of items) {
-      const tr = el("tr");
+      const ch = INV.changes.get(it.id);
+      const tr = el("tr", ch && now - ch.ts < FLASH_MS / 1000 ? "flash" : "");
+      tr.title = [it.kind, it.box_2d && `box_2d [${it.box_2d.join(", ")}]`, it.table_mm && `table_mm [${it.table_mm.join(", ")}]`]
+        .filter(Boolean).join(" · ");
       tr.appendChild(el("td", null, it.id));
       const td = el("td"); const st = it.status || "";
-      const pill = el("span", "pill " + (st.startsWith("sorted:") ? "sorted" : st), st);
-      if (it.note) pill.title = it.note;
+      const pill = el("span", "pill " + (st.startsWith("sorted:") ? "sorted" : st), st); pill.title = st;
       td.appendChild(pill); tr.appendChild(td);
-      tr.appendChild(el("td", "meta", it.box_2d ? `[${it.box_2d.join(", ")}]` : "—"));
+      const last = ch ? `${ch.from || "new"} → ${st}${ch.reason ? " · " + ch.reason : ""}` : (it.note || "");
+      const lc = el("td", "meta", last);
+      lc.title = ch ? `${clock(ch.ts)} · ${last}` : last;
+      tr.appendChild(lc);
       body.appendChild(tr);
     }
   }
 
   function renderMemory(st) {
     renderStack(st.task_stack || []);
-    renderInventory(st.inventory || []);
+    setInventory(st.inventory || []);
     $("holding").textContent = st.holding || "nothing";
     if (Array.isArray(st.bins) && st.bins.length) $("bins").textContent = st.bins.join(", ");
     const m = st.metrics || {};
@@ -600,12 +650,14 @@
     if (e.type === "snapshot") {
       if (e.id < S.maxId) clearAll();  // the server restarted: event ids began again at 1
       S.maxId = Math.max(S.maxId, e.id);
+      S.liveSince = (e.ts || Date.now() / 1000) - 0.5;  // only events after this are spoken
       return applySnapshot(e.payload || {});
     }
     if (S.seen.has(e.id)) return;  // replayed history overlaps the live queue
     S.seen.add(e.id); S.maxId = Math.max(S.maxId, e.id);
     const p = e.payload || {};
-    if (["task", "inventory", "skill", "phase", "question", "contract"].includes(e.type)) refreshSoon();
+    if (["task", "skill", "phase", "question", "contract"].includes(e.type)) refreshSoon();
+    if (e.ts >= S.liveSince) speakEvent(e.type, p);
     if (e.type === "skill" && p.phase === "start" && S.planNow) S.planNow.textContent = `running ${p.tool}(${argText(p.args)})`;
     if (e.type === "log" && typeof p.text === "string" && p.text.startsWith("plan: ")) {
       const calls = parsePlan(p.text);
@@ -631,6 +683,7 @@
       case "skill": return renderSkill(p, e.ts);
       case "inventory": {
         const it = p.item || {};
+        inventoryEvent(p, e.ts);
         return activity("inventory", "inventory", `${it.id}: ${p.from || "new"} → ${it.status}${p.reason ? " · " + p.reason : ""}`, e.ts);
       }
       case "safety": return renderSafety(p, e.ts);
@@ -642,41 +695,13 @@
   }
 
   function connect() {
-    const es = new EventSource("/stream");
+    const es = new EventSource("/stream?video=0");  // the camera lives on /camera
     es.onopen = () => setConn(true);
     es.onerror = () => setConn(false);  // EventSource retries on its own
     es.onmessage = (m) => {
       let e; try { e = JSON.parse(m.data); } catch { return; }
       try { handle(e); } catch (err) { console.error("event render failed", e, err); }
     };
-    es.addEventListener("frame", (m) => {  // video frames, sent as `event: frame` on /stream
-      let e; try { e = JSON.parse(m.data); } catch { return; }
-      const b64 = e.payload && e.payload.jpeg_b64;
-      if (b64) showFrame(b64);
-    });
-  }
-
-  // ---- video: base64 JPEG frames from /stream; MJPEG /video only if frames stop ------------
-  let lastFrameAt = 0, mjpegOn = false;
-  function showFrame(b64) {
-    const img = $("video");
-    lastFrameAt = Date.now();
-    if (mjpegOn) { mjpegOn = false; img.onerror = null; }
-    img.src = "data:image/jpeg;base64," + b64;
-    img.style.visibility = "visible";
-  }
-  function startMjpeg() {
-    const img = $("video");
-    mjpegOn = true;
-    img.onerror = () => { img.style.visibility = "hidden"; if (mjpegOn) setTimeout(startMjpeg, 3000); };
-    img.onload = () => { img.style.visibility = "visible"; };
-    img.src = "/video?t=" + Date.now();
-  }
-  function startVideo() {
-    $("video").style.visibility = "hidden";
-    setInterval(() => {  // no SSE frame for 3 s: show the MJPEG fallback
-      if (!mjpegOn && Date.now() - lastFrameAt > 3000) startMjpeg();
-    }, 1000);
   }
 
   // ---- controls --------------------------------------------------------------------------
@@ -697,6 +722,22 @@
   $("popClose").onclick = () => $("safetyPop").classList.remove("show");
   $("popLog").onclick = () => { const d = $("safetyDetails"); d.open = true; d.scrollIntoView({ block: "nearest" }); };
   $("zoom").onclick = () => $("zoom").classList.remove("show");
+
+  // Fake hand (mock/sim): toggles POST /debug/hand; the badge follows the real safety events.
+  let fakeHand = false;
+  $("fakeHand").onclick = async (ev) => {
+    ev.preventDefault();  // a button inside <summary> must not toggle the <details>
+    const btn = $("fakeHand");
+    try {
+      await post("/debug/hand", { in_zone: !fakeHand });
+      fakeHand = !fakeHand;
+      btn.textContent = `Fake hand: ${fakeHand ? "ON" : "off"}`;
+      btn.classList.toggle("on", fakeHand);
+    } catch (err) {
+      if (err.status === 404) { btn.disabled = true; btn.title = "Not available in real mode"; btn.textContent = "Fake hand: n/a"; }
+      else toast(`Fake hand failed: ${err.message}`);
+    }
+  };
 
   $("estop").onclick = estop;
   document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") { ev.preventDefault(); estop(); } });
@@ -726,7 +767,6 @@
 
   setSafety({});
   connect();
-  startVideo();
 })();
 </script>
 <script src="/static/voice.js" defer></script>

@@ -7,6 +7,124 @@
 //
 // Chrome and Edge only (Safari partly; Firefox has none). In Chrome the audio is recognised by
 // Google's speech service, so it needs the network; it works on localhost without HTTPS.
+
+// ---- Spoken replies (text to speech) ---------------------------------------------------
+// window.benchmateVoice.speak(text, {urgent}) reads BenchMate's replies aloud with the
+// browser's speechSynthesis. index.html calls it for live robot chat, questions and safety
+// alerts. Urgent lines (safety) cut in front; ordinary lines queue, and stale ones are dropped
+// so the voice never falls far behind. Pressing the mic silences it, so the microphone never
+// hears BenchMate's own "Stopped..." and sends a stop.
+(() => {
+  const synth = window.speechSynthesis;
+  const btn = document.getElementById("tts");
+  const KEY = "benchmate.tts";
+  const MAX_QUEUE = 2;  // ordinary lines waiting; older ones are dropped
+  let enabled = false, voice = null, queue = [], speaking = false;
+
+  if (!synth || !window.SpeechSynthesisUtterance) {
+    if (btn) { btn.disabled = true; btn.title = "This browser can't speak (no speechSynthesis)"; }
+    window.benchmateVoice = { speak() {}, cancel() {} };
+    return;
+  }
+
+  // Prefer natural-sounding voices in the page's language; fall back to the default.
+  function pickVoice() {
+    const voices = synth.getVoices();
+    if (!voices.length) return;
+    const lang = (navigator.language || "en-US").toLowerCase();
+    const base = lang.split("-")[0];
+    const score = (v) => {
+      const n = v.name.toLowerCase(), l = (v.lang || "").toLowerCase();
+      let s = 0;
+      if (l === lang) s += 40; else if (l.startsWith(base)) s += 25;
+      if (/natural|neural|premium|enhanced/.test(n)) s += 30;
+      if (/google/.test(n)) s += 15;                          // Chrome's online voices
+      if (/samantha|ava|allison|serena|daniel|karen/.test(n)) s += 12;  // good macOS voices
+      if (v.localService) s += 3;                              // lower latency
+      if (/compact|novelty|bells|whisper|zarvox|bad news|albert/.test(n)) s -= 50;
+      return s;
+    };
+    voice = voices.slice().sort((a, b) => score(b) - score(a))[0];
+  }
+  pickVoice();
+  synth.addEventListener?.("voiceschanged", pickVoice);
+
+  function render() {
+    if (!btn) return;
+    btn.textContent = enabled ? "🔊 Voice replies: on" : "🔈 Voice replies: off";
+    btn.classList.toggle("on", enabled);
+    btn.setAttribute("aria-pressed", enabled ? "true" : "false");
+    btn.title = enabled && voice ? `Speaking with ${voice.name}` : "Speak BenchMate's replies aloud";
+  }
+
+  function clean(text) {
+    // Read ids and codes naturally: "motor_02" -> "motor 2", "sorted:motors" -> "sorted motors".
+    return String(text)
+      .replace(/\b([a-z]+)_0*(\d+)\b/gi, "$1 $2")
+      .replace(/([a-z]):([a-z])/gi, "$1 $2")
+      .replace(/_/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 300);
+  }
+
+  function next() {
+    if (speaking || !queue.length) return;
+    const text = queue.shift();
+    const u = new SpeechSynthesisUtterance(text);
+    if (voice) { u.voice = voice; u.lang = voice.lang; }
+    u.rate = 1.05; u.pitch = 1.0; u.volume = 1.0;
+    speaking = true; btn?.classList.add("speaking");
+    const done = () => { speaking = false; btn?.classList.remove("speaking"); next(); };
+    u.onend = done; u.onerror = done;
+    synth.speak(u);
+  }
+
+  function speak(text, { urgent = false } = {}) {
+    if (!enabled || !text) return;
+    const line = clean(text);
+    if (!line) return;
+    if (urgent) {           // safety first: drop everything and say it now
+      queue = [line];
+      synth.cancel(); speaking = false;
+    } else {
+      queue.push(line);
+      while (queue.length > MAX_QUEUE) queue.shift();
+    }
+    next();
+  }
+
+  function cancel() {
+    queue = []; speaking = false;
+    synth.cancel();
+    btn?.classList.remove("speaking");
+  }
+
+  function setEnabled(on) {
+    enabled = on;
+    try { localStorage.setItem(KEY, on ? "1" : "0"); } catch {}
+    if (!on) cancel();
+    render();
+  }
+
+  btn?.addEventListener("click", () => {
+    setEnabled(!enabled);
+    // The click is a user gesture, which browsers need before audio plays; confirm it works.
+    if (enabled) speak("Voice replies on.");
+  });
+
+  // Remember the choice. Browsers still block audio until the first click or key on the page,
+  // so a remembered "on" starts speaking after the user has interacted once.
+  try { enabled = localStorage.getItem(KEY) === "1"; } catch {}
+  render();
+
+  // Chrome stops long utterances after ~15 s unless nudged; keep it alive while speaking.
+  setInterval(() => { if (synth.speaking && !synth.paused) { synth.pause(); synth.resume(); } }, 10000);
+
+  window.benchmateVoice = { speak, cancel, get enabled() { return enabled; } };
+})();
+
+// ---- Push-to-talk (speech to text) ------------------------------------------------------
 (() => {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   const mic = document.getElementById("mic");
@@ -43,6 +161,7 @@
 
   function start() {
     if (held) return;
+    window.benchmateVoice?.cancel();  // never let the mic hear BenchMate talking
     held = true; finalText = ""; interimText = ""; stopSent = false;
     savedDraft = input.value;
     rec = new SR();

@@ -13,6 +13,7 @@ work to the orchestrator through a `Bridge`. It never touches the arm.
                             named `event: frame` messages (base64 JPEG, VIDEO_FPS);
                             `?video=0` turns the frames off
     GET  /video             MJPEG (alias /video_feed), kept as a fallback
+    GET  /camera            the full-window camera page (static/camera.html)
     POST /debug/hand   202  mock/sim only
 
 Errors always come back as JSON: {"error": "<code>", "detail": ...}.
@@ -157,6 +158,13 @@ def create_app(bridge: Bridge, bus: EventBus) -> FastAPI:
         page = STATIC_DIR / "index.html"
         if not page.is_file():
             raise api_error(404, "not_found", "static/index.html is missing")
+        return FileResponse(page, headers={"Cache-Control": "no-store"})
+
+    @app.get("/camera", include_in_schema=False)
+    async def camera() -> FileResponse:
+        page = STATIC_DIR / "camera.html"
+        if not page.is_file():
+            raise api_error(404, "not_found", "static/camera.html is missing")
         return FileResponse(page, headers={"Cache-Control": "no-store"})
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR, check_dir=False), name="static")

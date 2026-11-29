@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BenchMate · Camera</title>
+<style>
+  :root {
+    --bg: #0d1014; --panel: #151a20; --panel-2: #1c232b; --line: #27303a;
+    --text: #e6ebf0; --muted: #8a96a3; --accent: #3cc7e6;
+    --ok: #3fbf6f; --warn: #f0a92e; --danger: #e5484d; --danger-2: #b3262b;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: #000; color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+         display: flex; flex-direction: column; overflow: hidden; }
+  header { display: flex; align-items: center; gap: 10px; padding: 8px 14px; background: var(--panel);
+           border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .brand { font-weight: 700; }
+  .badge { font: 600 12px/1 var(--mono); padding: 6px 9px; border-radius: 999px; border: 1px solid var(--line);
+           background: var(--panel-2); white-space: nowrap; }
+  .badge.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, transparent); }
+  .badge.warn { color: var(--warn); border-color: var(--warn); animation: pulse 1s infinite; }
+  .badge.danger { color: #fff; background: var(--danger); border-color: var(--danger); }
+  .badge.accent { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
+  @keyframes pulse { 50% { background: color-mix(in srgb, var(--warn) 25%, transparent); } }
+  .meta { color: var(--muted); font: 12px var(--mono); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); display: inline-block; margin-right: 5px; }
+  .dot.on { background: var(--ok); }
+  .spacer { flex: 1; }
+  button, a.btn { font: inherit; color: inherit; cursor: pointer; border: 1px solid var(--line); background: var(--panel-2);
+                  border-radius: 8px; padding: 7px 12px; text-decoration: none; white-space: nowrap; }
+  button:hover, a.btn:hover { border-color: var(--muted); }
+  #estop { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 800; letter-spacing: .04em; padding: 9px 16px; }
+  #estop:hover { background: var(--danger-2); }
+  #estop kbd { font: 11px var(--mono); opacity: .75; margin-left: 6px; }
+
+  .stage { position: relative; flex: 1; min-height: 0; display: grid; place-items: center; }
+  .stage { overflow: hidden; }
+  .stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; visibility: hidden; }
+  .stage .none { position: absolute; color: var(--muted); }
+  .stage::after { content: ""; position: absolute; inset: 0; pointer-events: none; border: 0 solid transparent; transition: border .15s; }
+  .stage.held::after { border: 6px solid var(--warn); }
+  .stage.estop::after { border: 6px solid var(--danger); }
+  .alert { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); padding: 8px 16px; border-radius: 999px;
+           font: 700 14px var(--mono); letter-spacing: .04em; display: none; }
+  .stage.held .alert { display: block; background: var(--warn); color: #241600; }
+  .stage.estop .alert { display: block; background: var(--danger); color: #fff; }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">BenchMate · Camera</span>
+  <span id="phase" class="badge accent">—</span>
+  <span id="safety" class="badge">—</span>
+  <span class="meta"><span id="conn" class="dot"></span><span id="connText">connecting</span></span>
+  <span class="meta" id="fps"></span>
+  <span class="spacer"></span>
+  <a class="btn" href="/" title="Back to the dashboard">Dashboard</a>
+  <button id="full" title="Full screen (F)">Full screen</button>
+  <button id="estop" title="Emergency stop (Esc)">EMERGENCY STOP<kbd>Esc</kbd></button>
+</header>
+<div class="stage" id="stage">
+  <span class="none" id="none">No video yet…</span>
+  <img id="video" alt="Live overhead camera with safety zones">
+  <div class="alert" id="alert"></div>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const safety = {};
+  let maxId = 0;
+
+  function setPhase(phase) {
+    const b = $("phase"); b.textContent = phase || "—";
+    b.className = "badge " + (phase === "ESTOPPED" ? "danger" : phase === "PAUSED" || phase === "AWAITING_USER" ? "warn" : "accent");
+  }
+  function setSafety(patch) {
+    Object.assign(safety, patch);
+    const b = $("safety"), stage = $("stage"), alert = $("alert");
+    stage.classList.toggle("estop", !!safety.estop);
+    stage.classList.toggle("held", !safety.estop && !!(safety.hand_in_zone || safety.user_paused));
+    if (safety.estop) { b.textContent = "E-STOP"; b.className = "badge danger"; alert.textContent = "EMERGENCY STOP"; }
+    else if (safety.hand_in_zone) { b.textContent = "HAND IN ZONE"; b.className = "badge warn"; alert.textContent = "HAND DETECTED · ARM HELD"; }
+    else if (safety.user_paused) { b.textContent = "PAUSED"; b.className = "badge warn"; alert.textContent = "PAUSED"; }
+    else { b.textContent = "MOTION OK"; b.className = "badge ok"; alert.textContent = ""; }
+  }
+  function setConn(on) { $("conn").classList.toggle("on", on); $("connText").textContent = on ? "live" : "reconnecting…"; }
+
+  function handle(e) {
+    const p = e.payload || {};
+    if (e.type === "snapshot") {
+      maxId = e.id;
+      setPhase(p.phase);
+      for (const k of Object.keys(safety)) delete safety[k];
+      setSafety(p.safety || {});
+      return;
+    }
+    if (e.id <= maxId) return;  // replayed history is already in the snapshot
+    maxId = e.id;
+    if (e.type === "phase") {
+      setPhase(p.to);
+      if (p.to === "PAUSED") setSafety({ user_paused: true }); else if (p.from === "PAUSED") setSafety({ user_paused: false });
+    } else if (e.type === "safety") {
+      setSafety({ trip: { hand_in_zone: true }, clear: { hand_in_zone: false },
+                  estop: { estop: true }, estop_cleared: { estop: false } }[p.state] || {});
+    }
+  }
+
+  // ---- video: base64 JPEG frames on /stream; MJPEG /video if they stop -------------------
+  let lastFrameAt = 0, mjpegOn = false, frames = 0;
+  function showFrame(b64) {
+    const img = $("video");
+    lastFrameAt = Date.now(); frames++;
+    if (mjpegOn) { mjpegOn = false; img.onerror = null; img.onload = null; }
+    img.src = "data:image/jpeg;base64," + b64;
+    img.style.visibility = "visible"; $("none").style.display = "none";
+  }
+  function startMjpeg() {
+    const img = $("video");
+    mjpegOn = true;
+    img.onerror = () => { img.style.visibility = "hidden"; $("none").style.display = ""; if (mjpegOn) setTimeout(startMjpeg, 3000); };
+    img.onload = () => { img.style.visibility = "visible"; $("none").style.display = "none"; };
+    img.src = "/video?t=" + Date.now();
+  }
+  setInterval(() => {
+    if (!mjpegOn && Date.now() - lastFrameAt > 3000) startMjpeg();
+    $("fps").textContent = mjpegOn ? "MJPEG fallback" : `${frames} fps`;
+    frames = 0;
+  }, 1000);
+
+  const es = new EventSource("/stream");
+  es.onopen = () => setConn(true);
+  es.onerror = () => setConn(false);
+  es.onmessage = (m) => { try { handle(JSON.parse(m.data)); } catch (err) { console.error(err); } };
+  es.addEventListener("frame", (m) => {
+    try { const b64 = JSON.parse(m.data).payload.jpeg_b64; if (b64) showFrame(b64); } catch {}
+  });
+
+  // ---- controls ---------------------------------------------------------------------------
+  async function estop() {
+    const btn = $("estop");
+    btn.firstChild.textContent = "STOPPING…";
+    try {
+      const res = await fetch("/estop", { method: "POST" });
+      if (!res.ok) throw new Error(res.statusText);
+      btn.firstChild.textContent = "STOPPED";
+      setTimeout(() => (btn.firstChild.textContent = "EMERGENCY STOP"), 1500);
+    } catch (err) {
+      btn.firstChild.textContent = "NOT CONFIRMED: USE HARDWARE STOP";
+    }
+  }
+  $("estop").onclick = estop;
+  const full = () => (document.fullscreenElement ? document.exitFullscreen() : $("stage").requestFullscreen?.());
+  $("full").onclick = full;
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") { ev.preventDefault(); estop(); }
+    else if (ev.key === "f" || ev.key === "F") full();
+  });
+  setSafety({});
+})();
+</script>
+</body>
+</html>

@@ -378,7 +378,7 @@ class EventType(StrEnum):
     TASK = "task"  # {"op": "push"|"pop"|"update"|"done"|"failed"|"cancelled", "frame": TaskFrame.to_dict()}
     SKILL = "skill"  # {"phase": "start"|"result", "tool": str, "args": dict, "result": dict|None, "ms": int|None}
     INVENTORY = "inventory"  # {"item": InventoryItem.to_dict(), "from": str|None, "reason": str}
-    SAFETY = "safety"  # {"state": "trip"|"clear"|"estop"|"estop_cleared", "reason": str, "snapshot_jpeg": str|None}
+    SAFETY = "safety"  # {"state": "trip"|"clear"|"estop"|"estop_cleared", "reason": str, "snapshot_jpeg": str|None, "error": str|None (optional; set -> HUD error popup)}
     CONTRACT = "contract"  # {"agreed": bool, "robot_scope": str, "human_scope": str, "hooks": [str]}
     METRIC = "metric"  # {"name": str, "value": float}
     LOG = "log"  # {"level": "info"|"warn"|"error", "text": str}  -- debug panel only
@@ -488,6 +488,8 @@ nearest box centre, within 80 on the 0–1000 scale. Items in `sorted:*`, `hande
 | `frame` | hud, per `/stream` connection (not the bus) | centre video panel |
 
 `snapshot_jpeg` is a path served by the HUD at `/data/safety/<file>.jpg`.
+A `safety` event with `error` set, or a `log` event at level `error` from source `safety`, opens
+the HUD's safety error popup; every safety event and safety-loop log line is listed in its safety log.
 
 ### 5.7 Message routing (`classify_message`)
 

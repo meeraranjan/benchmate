@@ -35,21 +35,30 @@ from skills.calibration import BoardSpec, View, detect, solve, tool_transform
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEED = 0.5  # rad/s
-SETTLE_SECONDS = 1.2  # phone video lags the arm
+SETTLE_SECONDS = 1.7  # the held board stops wobbling, and the phone video catches up
 # Start pose, joint degrees (pan, lift, elbow, wrist flex, wrist roll): fingers level and
 # pointing forward, about 15-20 cm up. Wrist roll 0 puts one finger above the other, so the
 # board is clamped by its near edge and lies flat.
 START_DEGREES = (0.0, -80.0, 69.0, 11.0, 0.0)
-# Joint offsets (degrees) around the start: pan, lift, elbow, wrist flex, wrist roll.
-SPREAD_DEGREES = (28.0, 10.0, 12.0, 20.0, 28.0)
+# Joint offset limits (degrees) around the start: pan, lift, elbow, wrist flex, wrist roll.
+# Roll is one-sided: the slanted camera sees a positively rolled board edge-on.
+LOW_DEGREES = (-28.0, -10.0, -12.0, -20.0, -30.0)
+HIGH_DEGREES = (28.0, 10.0, 12.0, 20.0, 0.0)
+# The board reaches well past the fingers: limit how far a pose tips it down (positive) or
+# up, which is the sum of the lift, elbow and wrist flex offsets.
+PITCH_DEGREES = (-35.0, 8.0)
 MIN_TOOL_Z = 0.07  # a pose that ends lower than this is not used again
 
 
 def offsets(count: int, seed: int = 3) -> np.ndarray:
     """Well-spread joint offsets (radians), starting at zero, ordered to keep moves short."""
     rng = np.random.default_rng(seed)
-    pool = rng.uniform(-1, 1, (600, 5))
-    chosen = [np.zeros(5)]
+    low, high = np.array(LOW_DEGREES), np.array(HIGH_DEGREES)
+    middle, half = (low + high) / 2, (high - low) / 2
+    pool = rng.uniform(-1, 1, (3000, 5))  # -1..1 spans low..high
+    pitch = (middle + pool * half)[:, 1:4].sum(axis=1)
+    pool = pool[(pitch >= PITCH_DEGREES[0]) & (pitch <= PITCH_DEGREES[1])]
+    chosen = [-middle / half]  # the start pose
     while len(chosen) < count:
         distance = np.min([np.linalg.norm(pool - c, axis=1) for c in chosen], axis=0)
         chosen.append(pool[int(np.argmax(distance))])
@@ -57,7 +66,7 @@ def offsets(count: int, seed: int = 3) -> np.ndarray:
     while chosen:
         nearest = min(range(len(chosen)), key=lambda i: np.linalg.norm(chosen[i] - ordered[-1]))
         ordered.append(chosen.pop(nearest))
-    return np.array(ordered) * np.radians(SPREAD_DEGREES)
+    return np.radians(middle + np.array(ordered) * half)
 
 
 def as_view(found, position, quaternion) -> View:

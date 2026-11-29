@@ -17,14 +17,15 @@ from pathlib import Path
 
 import numpy as np
 
-from skills.arm import Arm
+from skills.arm import DEFAULT_SPEED, Arm
 from skills.calibration import Calibration
 from skills.deliver import deliver_part
 from skills.pick import PickResult
 from skills.place import place_in_bin
 from skills.point_pick import pick_at
 from skills.results import SkillResult, Target, classify, target_pixel
-from skills.scene_map import SceneMap, to_pixel
+from skills.scene_map import CalibratedScene, SceneMap, to_pixel
+from skills.scene_pick import pick_from_scene
 from skills.vision import find_blob, skin_detector
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,7 +45,7 @@ def _part(pick: PickResult, scene: SceneMap) -> dict | None:
 
 
 class BenchMate:
-    def __init__(self, arm: Arm, calibration: Calibration, scene: SceneMap, *, log=print) -> None:
+    def __init__(self, arm: Arm, calibration: Calibration | None, scene: SceneMap, *, log=print) -> None:
         self.arm = arm
         self.calibration = calibration
         self.scene = scene
@@ -55,14 +56,24 @@ class BenchMate:
     @classmethod
     @asynccontextmanager
     async def connect(
-        cls, *, sim: bool = False, config: Path = ROOT / "config", log=print
+        cls, *, sim: bool = False, config: Path = ROOT / "config", speed: float = DEFAULT_SPEED, log=print
     ) -> AsyncIterator["BenchMate"]:
         """Lease the arm and load the calibration files (sim_* ones with `sim=True`)."""
         prefix = "sim_" if sim else ""
-        calibration = Calibration.load(config / f"{prefix}wrist_camera.json")
-        scene = SceneMap.load(config / f"{prefix}scene_map.json")
+        wrist = config / f"{prefix}wrist_camera.json"
+        markers = config / f"{prefix}scene_map.json"
+        # Table markers (and bins) if mapped; otherwise the fixed camera's own calibration.
+        scene = (
+            SceneMap.load(markers)
+            if markers.exists()
+            else CalibratedScene.from_camera(config / f"{prefix}scene_camera.json")
+        )
+        # A calibrated scene camera can pick on its own; a marker map needs the wrist one.
+        calibration = None
+        if wrist.exists() or not isinstance(scene, CalibratedScene):
+            calibration = Calibration.load(wrist)
         camera = "sim_wrist" if sim else "wrist"
-        async with Arm.connect("benchmate", wrist_camera=camera) as arm:
+        async with Arm.connect("benchmate", wrist_camera=camera, speed=speed) as arm:
             yield cls(arm, calibration, scene, log=log)
 
     @property
@@ -91,7 +102,12 @@ class BenchMate:
         pixel = await self._pixel(target)
         if isinstance(pixel, SkillResult):
             return pixel
-        result = await pick_at(self.arm, self.calibration, self.scene, pixel, log=self.log)
+        if isinstance(self.scene, CalibratedScene):
+            result = await pick_from_scene(
+                self.arm, self.scene, pixel, calibration=self.calibration, log=self.log
+            )
+        else:
+            result = await pick_at(self.arm, self.calibration, self.scene, pixel, log=self.log)
         part = _part(result, self.scene)
         detail = result.reason
         if result.success:
@@ -130,6 +146,8 @@ class BenchMate:
             return self._result(False, "already holding a part; omit the target to hand it over")
         if target is None and not self.held:
             return self._result(False, "not holding a part and no target given")
+        if self.calibration is None:
+            return self._result(False, "handover needs the wrist camera calibration (config/wrist_camera.json)")
         part_pixel = None
         if target is not None:
             part_pixel = await self._pixel(target)

@@ -115,6 +115,64 @@ class SceneMap:
         )
 
 
+# Table area the pixel -> table fit covers when it comes from a camera calibration, metres.
+WORK_X, WORK_Y = (0.08, 0.45), (-0.30, 0.30)
+
+
+@dataclass(frozen=True)
+class CalibratedScene(SceneMap):
+    """The same mapping from a calibrated fixed camera (scripts/calibrate_scene.py).
+
+    No table markers needed, but the camera must not move after calibration: nothing in a
+    frame can reveal that it did. The homography is fitted to the lens model over the work
+    area, so it is only valid there. The 3D calibration is kept too (`project`), which lets
+    the camera estimate a part's height (skills/scene_pick.py).
+    """
+
+    fixed: np.ndarray | None = None
+    image_size: tuple[int, int] = (0, 0)
+    K: np.ndarray | None = None
+    distortion: np.ndarray | None = None
+    T_base_camera: np.ndarray | None = None
+
+    @property
+    def position(self) -> np.ndarray:
+        """The camera in the robot frame, metres."""
+        return self.T_base_camera[:3, 3]
+
+    def project(self, points: np.ndarray) -> np.ndarray:
+        """Robot-frame points (N x 3) -> pixels (N x 2), through the full lens model."""
+        T = np.linalg.inv(self.T_base_camera)
+        pixels, _ = cv2.projectPoints(
+            np.float64(points), cv2.Rodrigues(T[:3, :3])[0], T[:3, 3], self.K, self.distortion
+        )
+        return pixels.reshape(-1, 2)
+
+    def homography(self, image: np.ndarray) -> np.ndarray:
+        size = (image.shape[1], image.shape[0])
+        if size != self.image_size:
+            raise ValueError(f"{self.camera} sends {size}, calibrated at {self.image_size}: recalibrate")
+        return self.fixed
+
+    @classmethod
+    def from_camera(cls, path: Path) -> "CalibratedScene":
+        data = json.loads(path.read_text())
+        K, distortion = np.array(data["camera_matrix"]), np.array(data["distortion"])
+        T = np.linalg.inv(np.array(data["T_base_camera"]))  # base -> camera
+        width, height = data["image_size"]
+        x, y = np.meshgrid(np.linspace(*WORK_X, 38), np.linspace(*WORK_Y, 61))
+        table = np.column_stack([x.ravel(), y.ravel(), np.zeros(x.size)])
+        pixels = cv2.projectPoints(table, cv2.Rodrigues(T[:3, :3])[0], T[:3, 3], K, distortion)[0].reshape(-1, 2)
+        # The distortion polynomial is meaningless far outside the image, so fit inside it.
+        inside = np.all((pixels > 0) & (pixels < [width, height]), axis=1)
+        if inside.sum() < 20:
+            raise ValueError(f"{path}: the camera barely sees the work area")
+        H, _ = cv2.findHomography(pixels[inside], table[inside, :2])
+        return cls(
+            data["camera"], {}, (), H, (width, height), K, distortion, np.array(data["T_base_camera"])
+        )
+
+
 def to_table(H: np.ndarray, pixel: tuple[float, float]) -> np.ndarray:
     return cv2.perspectiveTransform(np.float64(pixel).reshape(1, 1, 2), H).ravel()
 

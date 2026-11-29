@@ -80,7 +80,7 @@ def other_things(image: np.ndarray, target: np.ndarray, clutter: Detector) -> np
 # Given a wrist frame and the pixel where the part should appear: a detector for that part
 # and its blob, or None if nothing is there.
 Segmenter = Callable[[np.ndarray, np.ndarray], "tuple[Detector, Blob] | None"]
-MAX_POINT_DISTANCE = 160  # pixels from the expected spot
+MAX_POINT_DISTANCE = 160  # pixels from the expected spot, in a 640 wide image
 
 
 def colour_segmenter(
@@ -99,7 +99,7 @@ def colour_segmenter(
                 continue
             point = (float(pixel[0]), float(pixel[1]))
             distance = max(0.0, -cv2.pointPolygonTest(contour, point, True))
-            if distance <= MAX_POINT_DISTANCE and (best is None or distance < best[0]):
+            if distance <= MAX_POINT_DISTANCE * image.shape[1] / 640 and (best is None or distance < best[0]):
                 best = (distance, base, contour)
     if best is None:
         return None

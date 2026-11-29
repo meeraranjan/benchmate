@@ -8,3 +8,4 @@ data/
 sim/generated/
 config/sim_*
 models/
+config/so101-setup/

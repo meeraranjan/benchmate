@@ -2,11 +2,13 @@
 
     uv run python scripts/hand_test.py                          # webcam /dev/video0
     uv run python scripts/hand_test.py --source local:1         # another webcam
-    uv run python scripts/hand_test.py --source phone_overhead  # a station camera
+    uv run python scripts/hand_test.py --source phone_overhead  # a station camera, turned upright
     uv run python scripts/hand_test.py --source clip.mp4        # video file
     uv run python scripts/hand_test.py --source photo.jpg       # one image, saved annotated
 
 Open http://127.0.0.1:8802 to watch. Hand centres print in the terminal. Ctrl+C quits.
+The phone frame is turned 90 degrees counter-clockwise before detection (--no-rotate to
+keep it raw), so printed pixels match the images scripts/assist.py saves.
 """
 
 import asyncio
@@ -19,6 +21,7 @@ import cv2
 import cyclopts
 import numpy as np
 
+from skills.assist import upright
 from skills.hand_tracker import HandTracker, draw_hands
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp"}
@@ -82,10 +85,19 @@ async def frames(source: str):
 
 
 @app.default
-async def main(*, source: str = "local:0", port: int = 8802, max_hands: int = 2) -> None:
+async def main(
+    *, source: str = "local:0", port: int = 8802, max_hands: int = 2, rotate: bool | None = None
+) -> None:
+    """
+    Parameters
+    ----------
+    rotate: Turn frames 90 degrees counter-clockwise. Default: only for phone_overhead.
+    """
+    turn = source == "phone_overhead" if rotate is None else rotate
     path = Path(source)
     if path.suffix.lower() in IMAGE_SUFFIXES and path.is_file():
         image = cv2.imread(source)
+        image = upright(image) if turn else image
         with HandTracker(video=False, max_hands=max_hands) as tracker:
             hands = tracker.detect(image)
         for hand in hands:
@@ -101,6 +113,7 @@ async def main(*, source: str = "local:0", port: int = 8802, max_hands: int = 2)
     try:
         with HandTracker(max_hands=max_hands) as tracker:
             async for frame in frames(source):
+                frame = upright(frame) if turn else frame
                 began = time.monotonic()
                 hands = await asyncio.to_thread(tracker.detect, frame)
                 spent += time.monotonic() - began

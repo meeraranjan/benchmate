@@ -1,8 +1,11 @@
 """Put the held part down: at a point, or into a bin from the scene map."""
 
+import asyncio
 import math
 
-from skills.arm import SAFE_Z, Arm
+import numpy as np
+
+from skills.arm import PAN_AXIS_XY, SAFE_Z, Arm, wrap_angle
 from skills.scene_map import Bin
 
 CARRY_Z = SAFE_Z
@@ -53,6 +56,42 @@ async def set_down(arm: Arm, spot: Bin, grip_height: float, *, log=print) -> boo
     )
 
 
+# Dropping into a far bin (as skills/assist.py does on the real arm): release from above the
+# rim, leaning the fingers forward and stopping a little short of the centre if need be.
+DROP_ABOVE_RIM = 0.06
+DROP_MIN_Z = 0.09
+DROP_TILTS_DEGREES = (10, 25, 40, 50, 60, 70)
+DROP_SHORT = (0.0, 0.01, 0.02, 0.03)  # metres short of the bin centre, toward the base
+
+
+async def _drop_pose(arm: Arm, target: Bin, height: float):
+    """((x, y), yaw, tilt) nearest the bin centre that the arm can reach, or None."""
+    outward = np.array([target.x, target.y]) - PAN_AXIS_XY
+    radial = wrap_angle(math.atan2(outward[1], outward[0]) + math.pi / 2)
+    yaws = [(await arm.pose()).yaw, radial]  # keep the wrist still if possible: less shaking
+    outward = outward / np.linalg.norm(outward)
+    for short in DROP_SHORT:
+        x, y = (float(v) for v in np.array([target.x, target.y]) - short * outward)
+        for tilt in (math.radians(t) for t in DROP_TILTS_DEGREES):
+            for yaw in yaws:
+                if await arm.reachable(x, y, height, yaw, tilt):
+                    return (x, y), yaw, tilt
+    return None
+
+
 async def place_in_bin(arm: Arm, target: Bin, *, log=print) -> bool:
     log(f"place: into {target.name} at ({target.x * 1000:.0f}, {target.y * 1000:.0f}) mm")
-    return await place(arm, target.x, target.y, target.rim + RIM_CLEARANCE, log=log)
+    height = max(DROP_MIN_Z, target.rim + DROP_ABOVE_RIM)
+    pose = await _drop_pose(arm, target, height)
+    if pose is None:
+        log(f"place: no reachable release pose over {target.name}")
+        return False
+    (x, y), yaw, tilt = pose
+    await arm.lift(height)
+    above = await arm.move_to(x, y, height, yaw, tilt=tilt, allow_flip=False)
+    if not above.ok:
+        log(f"place: cannot get above {target.name}: {above}")
+        return False
+    await arm.open(RELEASE_OPENING)
+    await asyncio.sleep(0.8)  # let the part fall clear before moving away
+    return True

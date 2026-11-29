@@ -10,6 +10,7 @@ tipped away from the base ("tilt") where the arm cannot reach straight down.
 """
 
 import math
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -343,7 +344,16 @@ class Arm:
     # ---- cameras -------------------------------------------------------------------------
 
     async def frame(self, camera: str) -> np.ndarray:
-        """Latest JPEG from a station camera, decoded to an upright BGR image."""
+        """Latest JPEG from a station camera, decoded to an upright BGR image.
+
+        With BM_PHONE_ROOM set, `phone_overhead` is read straight from that LiveKit room
+        instead (skills/phone_feed.py), as the raw frame its calibration was made on.
+        """
+        room = os.environ.get("BM_PHONE_ROOM")
+        if camera == "phone_overhead" and room:
+            from skills import phone_feed
+
+            return await phone_feed.feed(room).latest()
         return decode_frame(camera, (await self.station.camera_jpeg(camera)).jpeg)
 
     async def wrist_frame(self) -> np.ndarray:

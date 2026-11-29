@@ -12,8 +12,10 @@ from skills.grasp_plan import ENOUGH_CLEARANCE, plan_grasps
 from skills.servo import SETTLE_SECONDS, Located, Log, ServoError, locate
 from skills.vision import Detector, find_blob
 
-FINGER_DEPTH = 0.015  # how far below the part's top the fingertips aim
-MIN_GRASP_Z = 0.006  # lowest tool height; the table guard still applies
+# On the real arm, gripping at mid-height drags the moving finger on the table and stalls
+# it; just below the top works (a motor with its top at 21 mm: grip at 17-18 mm).
+FINGER_DEPTH = 0.005  # how far below the part's top the tool point aims
+MIN_GRASP_Z = 0.012  # lowest tool height: lower, the moving finger drags on the table
 GRASP_TILTS_DEGREES = (0, 5, 15, 25, 35)  # straight down first
 TILTED_SQUEEZE_PENALTY = 0.010  # metres of extra width a fully tilted closing line costs
 RETRY_LOWER = 0.005  # each retry after a miss grips this much lower

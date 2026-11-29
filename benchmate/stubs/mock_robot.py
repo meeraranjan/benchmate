@@ -173,6 +173,10 @@ class MockBenchMate:
         await self._work("park")
         return self._result(True, "parked above the table")
 
+    async def survey(self) -> SkillResult:
+        await self._work("survey")
+        return self._result(True, "looking over the table")
+
     async def stop(self) -> SkillResult:
         self.stopped = True
         self.log("[mock] STOP")

@@ -365,7 +365,7 @@ class RulePlanner:
         self.budget: Budget | None = None
         self.mode = "rules"
 
-    async def detect_items(self, scene_jpeg: bytes | None) -> list[dict]:
+    async def detect_items(self, scene_jpeg: bytes | None, wrist_jpeg: bytes | None = None) -> list[dict]:
         if self.detect_fn is None:
             raise PlannerError("the rules planner has no detector in this mode")
         return self.detect_fn()[: self.settings.get("demo", {}).get("max_items", 5)]
@@ -444,9 +444,15 @@ def _kind_of(ctx: PlannerContext, item_id: str) -> str | None:
 # ---- Gemini -------------------------------------------------------------------------------
 
 DETECT_PROMPT = (
-    "List every loose part lying on the table outside the bins: motors, wheels and tools (a "
-    "screwdriver counts as a tool). Ignore parts inside bins, hands, the robot arm, cables and "
-    "boards. For each part give its kind and a tight box_2d [ymin, xmin, ymax, xmax] on a 0-1000 scale."
+    "List every loose part lying on the large WHITE SHEET of paper (the robot's work area), outside "
+    "the bins: motors, wheels and tools (a screwdriver counts as a tool). Ignore anything off the "
+    "white sheet (on the wooden desk), parts inside bins, hands, the robot arm, cables and boards. For each part give its kind and a tight box_2d [ymin, xmin, ymax, xmax] on a 0-1000 scale."
+)
+DETECT_WRIST_NOTE = (
+    "The FIRST image is the fixed overhead camera; the SECOND is the robot's wrist camera, looking "
+    "down at the table from above (its white fingers at the bottom). Use the second image to tell "
+    "loose parts on the table from parts already inside a bin (bowl), but give every box_2d on the "
+    "FIRST image."
 )
 DETECT_SCHEMA = {
     "type": "object",
@@ -546,8 +552,12 @@ class Planner:
     def _image(self, scene_jpeg: bytes | None) -> list:
         return [self.types.Part.from_bytes(data=scene_jpeg, mime_type="image/jpeg")] if scene_jpeg else []
 
-    async def detect_items(self, scene_jpeg: bytes) -> list[dict]:
-        parts = self._image(scene_jpeg) + [self.types.Part.from_text(text=DETECT_PROMPT)]
+    async def detect_items(self, scene_jpeg: bytes, wrist_jpeg: bytes | None = None) -> list[dict]:
+        parts = self._image(scene_jpeg)
+        if wrist_jpeg:
+            parts += [self.types.Part.from_bytes(data=wrist_jpeg, mime_type="image/jpeg"),
+                      self.types.Part.from_text(text=DETECT_WRIST_NOTE)]
+        parts.append(self.types.Part.from_text(text=DETECT_PROMPT))
         response = await self._generate("detect_items", parts, self._json_config(DETECT_SCHEMA))
         try:
             items = json.loads(response.text or "{}").get("items", [])

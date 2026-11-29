@@ -63,6 +63,7 @@ class Orchestrator:
         self._need_turn0 = True
         self._need_contract = False
         self._user_goal = ""
+        self._contract_goal: str | None = None  # the goal the current contract was proposed with
         self._phase_before_pause: Phase | None = None
         self._phase_before_question: Phase | None = None
         self._notes: list[str] = []
@@ -73,6 +74,7 @@ class Orchestrator:
         self._revision_ts = 0.0
         self._skill_running: str | None = None
         self._pending_call: ToolCall | None = None  # a step decided in code, run on the next loop pass
+        self._handover_active = False  # the bubble gate is switched off for a delivery task
         self._stopping = False
 
     # ==== the main loop ====================================================================
@@ -95,6 +97,8 @@ class Orchestrator:
         if self.phase == Phase.NEGOTIATING:
             if self._need_turn0:
                 await self._turn_zero()
+            elif self._need_contract and self._user_goal == self._contract_goal:
+                self._need_contract = False  # turn 0 already proposed with this goal
             elif self._need_contract:
                 await self._propose_contract()
             else:
@@ -145,9 +149,9 @@ class Orchestrator:
 
     async def _turn_zero(self) -> None:
         self._need_turn0 = False
-        jpeg = await self._scene_jpeg()
+        jpeg, wrist = await self._survey()
         try:
-            detections = await self.planner.detect_items(jpeg)
+            detections = await self.planner.detect_items(jpeg, wrist_jpeg=wrist)
         except PlannerError as error:
             self._log("warn", f"turn 0 detect_items: {error}")
             self._say("I couldn't look at the table, so my inventory is empty.")
@@ -158,6 +162,7 @@ class Orchestrator:
 
     async def _propose_contract(self, jpeg: bytes | None = None) -> None:
         self._need_contract = False
+        self._contract_goal = self._user_goal
         items = self.world.items()
         if jpeg is None and self.planner.needs_image and not items:
             jpeg = await self._scene_jpeg()
@@ -185,9 +190,9 @@ class Orchestrator:
 
     async def _reconcile(self) -> None:
         self.world.needs_reconcile = False  # one attempt per trip, even if it fails
-        jpeg = await self._scene_jpeg()
+        jpeg, wrist = await self._survey()
         try:
-            detections = await self.planner.detect_items(jpeg)
+            detections = await self.planner.detect_items(jpeg, wrist_jpeg=wrist)
         except PlannerError as error:
             self._log("warn", f"reconcile skipped: {error}")
             return
@@ -195,6 +200,10 @@ class Orchestrator:
         hand = trips != self._trips_at_reconcile
         self._trips_at_reconcile = trips
         changed = self.world.reconcile(detections, hand_trip_since_last=hand)
+        if changed and self._pending_call is not None:
+            self._log("info", f"dropped held {self._pending_call.name}: the parts changed")
+            self._pending_call = None
+            self._dirty = True  # plan again from the new inventory
         taken = [i.id for i in changed if i.status == "taken_by_human"]
         if taken:
             self._say(f"I see you took {', '.join(taken)}.")
@@ -244,7 +253,11 @@ class Orchestrator:
                 self._reject(call, "skipped: a question is open")
                 continue
             if self.phase not in ACTIVE or not self.safety.state.motion_allowed:
-                self._reject(call, "skipped: motion is held")
+                # Held while the planner was thinking (user stop or hand trip): keep the move and
+                # run it once motion is allowed, instead of paying for a new planner turn.
+                # A reconcile that changes the inventory drops it (see _reconcile).
+                self._pending_call = call
+                self._log("info", f"holding {call.name} until motion is allowed")
                 continue
             if call.name == "deliver_to_hand" and call.args.get("target") is not None:
                 call = self._split_delivery(call)
@@ -389,7 +402,13 @@ class Orchestrator:
         async with self.bench_lock:
             self._skill_running = name
             if handover:
-                self.safety.set_handover(True)
+                self._handover_gate(True)
+            elif self._handover_active:
+                self._handover_gate(False)  # the arm moves for something else: hand checks back on
+            if handover:
+                # Only now is a hand near the arm expected: before this (the pick) the bubble
+                # gate would rightly stop the arm for it.
+                self._say("Hold your open hand out now, palm up and still.")
             try:
                 result = await self._call_tool(name, args)
             except Exception as error:  # skills shouldn't raise; if one does, it's a failed step
@@ -397,8 +416,9 @@ class Orchestrator:
                           "holding": self._holding(), "retry_helps": False}
             finally:
                 self._skill_running = None
-                if handover:
-                    self.safety.set_handover(False)
+                # The bubble gate stays OFF for the whole delivery task, not just this call: after
+                # a failed attempt the person's hand is still out next to the arm, waiting.
+                # It comes back on when the task ends (_pop) or any other skill starts.
         ms = round((time.monotonic() - start) * 1000)
         interrupted = self.safety.state.trips != trips_before or self.pause_count != pauses_before
         self.bus.publish(EventType.SKILL, "orchestrator", {"phase": "result", "tool": name, "args": args, "result": result,
@@ -613,6 +633,7 @@ class Orchestrator:
             self.bench.release_motion()
         self._phase_before_pause = self._phase_before_question = None
         self._user_goal = ""
+        self._contract_goal = None
         self._need_turn0 = True
         self._dirty = False
         self._set_phase(Phase.NEGOTIATING, "reset")
@@ -667,7 +688,16 @@ class Orchestrator:
 
     # ==== helpers ==========================================================================
 
+    def _handover_gate(self, off: bool) -> None:
+        """Explicitly switch the bubble gate off (True) or back on (False) for a handover."""
+        if off != self._handover_active:
+            self._handover_active = off
+            self._log("info", "bubble gate OFF: handover in progress" if off else "bubble gate ON: handover over")
+        self.safety.set_handover(off)
+
     def _pop(self, status: str) -> TaskFrame | None:
+        if self._handover_active and (top := self.stack.top()) is not None and top.kind == "DELIVER_PART":
+            self._handover_gate(False)
         frame = self.stack.pop(status)
         if frame is not None and status == "done":
             self.metrics["tasks_done"] += 1
@@ -733,6 +763,20 @@ class Orchestrator:
             notes=notes,
             scene_jpeg=await self._scene_jpeg() if self.planner.needs_image else None,
         )
+
+    async def _survey(self) -> tuple[bytes | None, bytes | None]:
+        """Rise to the high look pose (out of the phone's view), then the scene image and the
+        wrist camera's view from above, for detection. Motion still obeys the gate."""
+        wrist = None
+        if self.planner.needs_image and hasattr(self.bench, "survey") and not self.bench.holding:
+            try:
+                async with self.bench_lock:
+                    await self.bench.survey()
+                frame = await self.bench.wrist_frame()
+                wrist = await asyncio.to_thread(encode_scene, frame, self.image_max_px, self.image_quality)
+            except Exception as error:
+                self._log("warn", f"survey: {error}")
+        return await self._scene_jpeg(), wrist
 
     async def _scene_jpeg(self) -> bytes | None:
         if not self.planner.needs_image:

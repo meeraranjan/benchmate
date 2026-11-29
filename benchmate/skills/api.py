@@ -11,6 +11,10 @@ skills/tools.py. No skill raises for an ordinary failure; `stop()` needs no leas
 safe to call from a safety gate at any time. stubs/mock_robot.py has the same interface.
 """
 
+import asyncio
+import json
+import math
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,16 +23,21 @@ import numpy as np
 
 from skills.arm import DEFAULT_SPEED, Arm
 from skills.calibration import Calibration
-from skills.deliver import deliver_part
+from skills.deliver import SURVEY_TILT, SURVEY_X, SURVEY_Z, deliver_part
 from skills.pick import PickResult
 from skills.place import place_in_bin
 from skills.point_pick import pick_at
 from skills.results import SkillResult, Target, classify, target_pixel
-from skills.scene_map import CalibratedScene, SceneMap, to_pixel
+from skills.scene_map import Bin, CalibratedScene, SceneMap, to_pixel
 from skills.scene_pick import pick_from_scene
 from skills.vision import find_blob, skin_detector
 
 ROOT = Path(__file__).resolve().parents[1]
+# Assisted pick (measured on the real arm): narrow the jaws to the part's width plus this
+# before lowering, and grip just below the top; lower, the moving finger drags on the table.
+JAW_SPARE, JAW_GAP_MIN, JAW_GAP_MAX = 12, 20, 65  # mm
+GRIP_BELOW_TOP, GRIP_MIN_Z = 0.004, 0.012  # metres
+HELD_OPENING = (0.03, 0.35)  # jaw opening after closing on a part
 
 
 def _part(pick: PickResult, scene: SceneMap) -> dict | None:
@@ -68,6 +77,10 @@ class BenchMate:
             if markers.exists()
             else CalibratedScene.from_camera(config / f"{prefix}scene_camera.json")
         )
+        bins_file = config / f"{prefix}bins.json"  # saved by scripts/assist.py save-bin
+        if isinstance(scene, CalibratedScene) and bins_file.exists():
+            for name, b in json.loads(bins_file.read_text()).items():
+                scene = scene.with_bin(Bin(name, b["x"], b["y"], b["rim"]))
         # A calibrated scene camera can pick on its own; a marker map needs the wrist one.
         calibration = None
         if wrist.exists() or not isinstance(scene, CalibratedScene):
@@ -102,7 +115,9 @@ class BenchMate:
         pixel = await self._pixel(target)
         if isinstance(pixel, SkillResult):
             return pixel
-        if isinstance(self.scene, CalibratedScene):
+        if isinstance(self.scene, CalibratedScene) and self.calibration is not None:
+            result = await self._assisted_pick(pixel)
+        elif isinstance(self.scene, CalibratedScene):
             result = await pick_from_scene(
                 self.arm, self.scene, pixel, calibration=self.calibration, log=self.log
             )
@@ -116,6 +131,81 @@ class BenchMate:
             size = f" ({part['width_mm']} x {part['length_mm']} mm)" if part else ""
             detail = f"picked {self.held_label}{size} {where}"
         return self._result(result.success, detail, part)
+
+    async def _assisted_pick(self, pixel: tuple[float, float]) -> PickResult:
+        """skills/assist.py's steps, run in code: the model only points at the part.
+
+        Approach (scene, then wrist refinement), narrow the jaws in the air to the measured
+        width + JAW_SPARE, lower to just below the part's top, close, lift, and check the
+        grip by how far the jaws closed.
+        """
+        from skills.assist import Assist
+        from skills.grasp_plan import jaw_opening
+
+        assist = Assist(self.arm, self.scene, self.calibration, bins_file=ROOT / "config/bins.json", log=self.log)
+        assist.scene_frame = self.scene_frame
+        # Assist takes pixels of the upright (counter-clockwise) scene image; ours are raw.
+        raw_width = self.scene.image_size[0]
+        staged = await assist.approach((pixel[1], raw_width - 1 - pixel[0]))
+        if not staged.get("status", "").startswith("staged"):
+            await self.arm.lift()
+            return PickResult(False, f"could not get to the part: {staged.get('status')}")
+        width = (staged.get("wrist") or {}).get("width_mm") or 40
+        gap = min(JAW_GAP_MAX, max(JAW_GAP_MIN, width + JAW_SPARE)) / 1000
+        await self.arm.gripper(jaw_opening(gap))
+        height = staged["scene"]["height_mm"] / 1000
+        grip_z = max(GRIP_MIN_Z, height - GRIP_BELOW_TOP)
+        here = await self.arm.pose()
+        self.log(f"assisted pick: part {width} mm wide, top {height * 1000:.0f} mm; jaws {gap * 1000:.0f} mm,"
+                 f" grip at {grip_z * 1000:.0f} mm")
+        status = await assist.goto(here.x, here.y, grip_z, here.yaw, here.tilt)
+        if not status.startswith("ok"):
+            await self.arm.lift()
+            return PickResult(False, f"could not lower to the grip height: {status}")
+        grabbed = await assist.grab()
+        opening = grabbed.get("opening") or 0.0
+        if not HELD_OPENING[0] < opening < HELD_OPENING[1]:
+            await self.arm.open(0.5)
+            return PickResult(False, f"jaws closed on nothing (opening {opening:.2f})")
+        return PickResult(True, "holding", None, grip_z)
+
+    async def _handover(self, room: str) -> SkillResult:
+        """skills/handover.py: palm in 3D from both cameras, the interaction gate in its own
+        thread, then above the palm, lower and release. On any doubt it keeps holding."""
+        from skills import handover
+
+        given = self.held_label
+        try:
+            palm = await handover.measure_palm(self.arm, self.scene, self.calibration, self.scene_frame, self.log)
+        except LookupError as error:
+            # Move away from the hand before reporting: the bubble gate comes back on as soon
+            # as this skill returns, and a hand right under the arm would trip it at once.
+            await self.arm.home()
+            return self._result(False, f"holding the part; hand: {error}")
+        gate = handover.HandoverGate(palm, self.scene, self.held.grip_height, self.arm.name, room, self.log)
+        gate.start()
+        try:
+            await asyncio.sleep(0.5)  # let the gate see the hand before moving near it
+            status = await handover.give(self.arm, gate, self.log)
+        finally:
+            gate.stop()
+            if gate.state.trips:
+                self.log(f"handover gate trips: {gate.state.trips}")
+        if status != "released":
+            await self.arm.home()
+            return self._result(False, f"holding the part; {status}")
+        self.held = self.held_label = None
+        await self.arm.home()
+        return self._result(True, f"put {given} into the person's hand")
+
+    async def survey(self) -> SkillResult:
+        """Rise to the high look pose over the work area (clears the phone's view, and the
+        wrist camera sees the table). Keeps holding anything in the gripper."""
+        await self.arm.lift(SURVEY_Z)
+        moved = await self.arm.move_to(SURVEY_X, 0.0, SURVEY_Z, math.pi / 2, tilt=SURVEY_TILT)
+        if not moved.ok:
+            moved = await self.arm.home()
+        return self._result(moved.ok, "looking over the table" if moved.ok else f"survey: {moved.outcome}")
 
     async def place(self, bin_name: str) -> SkillResult:
         """Put the held part into a mapped bin, e.g. "motors"."""
@@ -148,6 +238,9 @@ class BenchMate:
             return self._result(False, "not holding a part and no target given")
         if self.calibration is None:
             return self._result(False, "handover needs the wrist camera calibration (config/wrist_camera.json)")
+        room = os.environ.get("BM_PHONE_ROOM")
+        if target is None and isinstance(self.scene, CalibratedScene) and room:
+            return await self._handover(room)
         part_pixel = None
         if target is not None:
             part_pixel = await self._pixel(target)

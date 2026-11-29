@@ -165,9 +165,15 @@ class SafetyGate:
         self._last_trip_ts = 0.0              # last time a frame tripped (clear hysteresis)
 
     def _load_scene_map(self, settings: dict) -> "sm.SceneMap | None":
-        path = settings.get("scene_map_path", "config/scene_map.json")
+        path = Path(settings.get("scene_map_path", "config/scene_map.json"))
         try:
-            return sm.SceneMap.load(Path(path))
+            return sm.SceneMap.load(path)
+        except Exception:
+            pass
+        # No table-marker map: the calibrated phone camera gives the same pixel -> table
+        # mapping (config/scene_camera.json, made by scripts/calibrate_scene.py).
+        try:
+            return sm.CalibratedScene.from_camera(path.with_name(path.name.replace("scene_map", "scene_camera")))
         except Exception:
             return None  # no map yet (mock / native dev): real geometry is skipped, inject() works
 
@@ -197,6 +203,10 @@ class SafetyGate:
         if self._last_frame is None:
             return None
         frame = self._annotate(self._last_frame.copy())
+        if isinstance(self._scene, sm.CalibratedScene) and frame.shape[0] > frame.shape[1]:
+            # The phone streams sideways and its calibration is on that raw frame: turn only
+            # the picture shown on the HUD upright.
+            frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
         ok, buf = cv2.imencode(".jpg", frame)
         return buf.tobytes() if ok else None
 

@@ -7,3 +7,4 @@ traces/
 data/
 sim/generated/
 config/sim_*
+models/

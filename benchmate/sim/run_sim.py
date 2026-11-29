@@ -25,6 +25,7 @@ FIXTURE = Path(__file__).resolve().parents[2] / "rua/examples/mujoco_sim"
 sys.path.insert(0, str(FIXTURE))
 
 import cyclopts  # noqa: E402
+import numpy as np  # noqa: E402
 from arm_config import load_station_arms  # noqa: E402
 from camera_server import CAMERA_SOCKET_NAME, CameraServer  # noqa: E402
 from mujoco_runtime import mujoco  # noqa: E402
@@ -43,6 +44,7 @@ from sim_plant import PlantArm, serve_plants  # noqa: E402
 
 SCENE = Path(__file__).with_name("scene.xml")
 GROUND_TRUTH_PERIOD_SECONDS = 0.1
+BOARD_DEPTH = 0.153  # the sim board's short side, with its white margin
 # Grip contact tuning (sim only). The fingers' collision shapes are convex hulls of the
 # finger meshes, so a pinched part touches them at only a few points; with the stock
 # soft contacts it slowly slides out. These settings hold a grasped part still.
@@ -140,12 +142,18 @@ def main(
         **wrist_cameras,
         **scene_cameras,
     }
-    renderer: mujoco.Renderer | None = None
+    renderers: dict[tuple[int, int], mujoco.Renderer] = {}
+    # Scene cameras may render larger when the scene allows it (<global offwidth=...>), like
+    # a phone does; the wrist and overview stay at the fixture's size.
+    large = (int(model.vis.global_.offheight), int(model.vis.global_.offwidth))
 
     def render(camera: str) -> bytes:
-        nonlocal renderer
-        if renderer is None:
-            renderer = mujoco.Renderer(model, FRAME_HEIGHT, FRAME_WIDTH)
+        size = (FRAME_HEIGHT, FRAME_WIDTH)
+        if camera in scene_cameras and large[1] > FRAME_WIDTH:
+            size = large
+        if size not in renderers:
+            renderers[size] = mujoco.Renderer(model, *size)
+        renderer = renderers[size]
         renderer.update_scene(data, camera=camera_views[camera])
         encoded = io.BytesIO()
         Image.fromarray(renderer.render()).save(encoded, format="JPEG", quality=90)
@@ -182,6 +190,42 @@ def main(
             window.cam.distance, window.cam.azimuth, window.cam.elevation = 0.8, 145, -30
     last_sync = 0.0
 
+    # Held calibration board (sim/calib_scene.py --held): a mocap body that follows the
+    # gripper, placed flat at the tool when "attach_board" is touched.
+    board_path = socket_directory / "attach_board"
+    board = next((i for i in range(model.nbody) if model.body(i).name == "held_board"), -1)
+    gripper_body = next(
+        (i for i in range(model.nbody) if model.body(i).name.endswith("gripper_link")), -1
+    )
+    board_offset: tuple[np.ndarray, np.ndarray] | None = None
+
+    def follow_gripper() -> None:
+        nonlocal board_offset
+        if board < 0 or gripper_body < 0:
+            return
+        # Copies: these arrays are live views that change with every step.
+        position = data.xpos[gripper_body].copy()
+        rotation = data.xmat[gripper_body].reshape(3, 3).copy()
+        if board_path.exists():
+            try:
+                grip = json.loads(board_path.read_text())
+            except ValueError:
+                return  # half-written; the next step retries
+            board_path.unlink(missing_ok=True)
+            forward = np.array([grip["approach"][0], grip["approach"][1], 0.0])
+            forward /= np.linalg.norm(forward)
+            # Clamped by its near edge (15 mm between the fingers), lying flat.
+            centre = np.array(grip["position"]) + forward * (BOARD_DEPTH / 2 - 0.015)
+            board_offset = (rotation.T @ (centre - position), rotation.T)  # flat in the world
+        if board_offset is None:
+            return
+        offset, relative = board_offset
+        mocap = model.body_mocapid[board]
+        data.mocap_pos[mocap] = position + rotation @ offset
+        quaternion = np.zeros(4)
+        mujoco.mju_mat2Quat(quaternion, (rotation @ relative).flatten())
+        data.mocap_quat[mocap] = quaternion
+
     def after_step() -> None:
         nonlocal last_truth, last_sync, hand_stamp
         if hand_mocap >= 0 and hand_path.exists() and hand_path.stat().st_mtime != hand_stamp:
@@ -194,6 +238,7 @@ def main(
             last_sync = time.monotonic()
             if window.is_running():
                 window.sync()
+        follow_gripper()
         if reset_path.exists():
             reset_path.unlink(missing_ok=True)
             for address in free_bodies.values():
@@ -248,7 +293,7 @@ def main(
         cameras.close()
         if window is not None:
             window.close()
-        if renderer is not None:
+        for renderer in renderers.values():
             renderer.close()
 
 

@@ -11,6 +11,7 @@ OpenCV's (x right, y down, z forward).
 """
 
 import json
+import xml.etree.ElementTree as ET
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -283,6 +284,34 @@ def _solve(views: list[View], image_size: tuple[int, int]) -> Calibration:
     )
     object.__setattr__(result, "fit_error_px", float(np.sqrt(np.mean(errors**2))))
     return result
+
+
+WRIST_URDF = Path(__file__).resolve().parents[2] / "rua/robots/so101/robot-soft-gripper-camera.urdf"
+# Lens centre out of the camera board's front face, as in RUA's MuJoCo fixture. The URDF
+# stops at the board. Assumes the HBVCAM-W20217 module of RUA's soft-gripper profile.
+LENS_FROM_BOARD = 0.016
+
+
+def mount_from_urdf(urdf: Path = WRIST_URDF) -> np.ndarray:
+    """T_tool_camera (OpenCV axes) from the robot model: the design mounting, unmeasured."""
+    joints = {j.get("name"): j for j in ET.parse(urdf).getroot().findall("joint")}
+
+    def origin(name: str, parent: str) -> np.ndarray:
+        joint = joints[name]
+        if joint.find("parent").get("link") != parent:
+            raise ValueError(f"{name} is not attached to {parent} in {urdf}")
+        element = joint.find("origin")
+        r, p, y = (float(v) for v in element.get("rpy").split())
+        x_axis = cv2.Rodrigues(np.array([r, 0.0, 0.0]))[0]
+        y_axis = cv2.Rodrigues(np.array([0.0, p, 0.0]))[0]
+        z_axis = cv2.Rodrigues(np.array([0.0, 0.0, y]))[0]
+        position = np.array([float(v) for v in element.get("xyz").split()])
+        return transform(z_axis @ y_axis @ x_axis, position)
+
+    tool = origin("gripper_frame_joint", "gripper_link")
+    board = origin("wrist_camera_board_joint", "gripper_link")
+    lens = transform(np.eye(3), np.array([0.0, 0.0, LENS_FROM_BOARD]))
+    return np.linalg.solve(tool, board @ lens)
 
 
 def triangulate(rays: list[tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarray, float]:

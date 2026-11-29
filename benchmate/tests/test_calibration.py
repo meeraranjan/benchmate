@@ -3,7 +3,7 @@
 import cv2
 import numpy as np
 
-from skills.calibration import BoardSpec, View, solve, transform
+from skills.calibration import BoardSpec, View, mount_from_urdf, solve, transform
 
 
 def rotation(vector) -> np.ndarray:
@@ -43,3 +43,11 @@ def test_recovers_lens_and_mounting():
     assert abs(result.K[0, 0] - 420) < 6
     assert np.linalg.norm(result.T_tool_camera[:3, 3] - X[:3, 3]) < 0.003
     assert result.heldout_error_mm < 1.0
+
+
+def test_urdf_mounting_matches_the_simulated_camera():
+    T = mount_from_urdf()
+    # Values recovered by calibrating the simulated wrist camera.
+    assert np.linalg.norm(T[:3, 3] - [-0.0034, 0.0639, -0.0947]) < 0.001
+    assert np.allclose(T[:3, :3] @ T[:3, :3].T, np.eye(3), atol=1e-6)
+    assert np.isclose(np.degrees(np.arccos(T[2, 2])), 25.0, atol=0.5)

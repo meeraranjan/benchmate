@@ -22,7 +22,8 @@ app = cyclopts.App(help=__doc__)
 
 
 @app.default
-def main(*, x: float = 0.25, y: float = 0.0, yaw_degrees: float = 0.0) -> None:
+def main(*, x: float = 0.25, y: float = 0.0, yaw_degrees: float = 0.0, held: bool = False) -> None:
+    """--held: the board follows the gripper (for scripts/calibrate_scene.py)."""
     spec = BoardSpec()
     OUT.mkdir(exist_ok=True)
     margin = round(MARGIN_MM * PIXELS_PER_MM)
@@ -51,7 +52,12 @@ def main(*, x: float = 0.25, y: float = 0.0, yaw_degrees: float = 0.0) -> None:
         f'          pos="{x} {y} 0.0005" euler="0 0 {math.degrees(yaw)}" contype="0" conaffinity="0"/>\n'
         "  </worldbody>",
     )
-    path = OUT / "calib_scene.xml"
+    if held:
+        geom = re.search(r'  <geom name="board"[^>]*/>\n', scene, flags=re.S).group(0)
+        inner = re.sub(r'pos="[^"]*"', 'pos="0 0 0"', geom)
+        scene = scene.replace(geom, f'  <body name="held_board" mocap="true" pos="1.5 0 0">\n  {inner}  </body>\n')
+        scene = scene.replace("<global ", '<global offwidth="1280" offheight="960" ')
+    path = OUT / ("held_board_scene.xml" if held else "calib_scene.xml")
     path.write_text(scene)
     print(f"wrote {path} (board centre {x}, {y}; {2 * half_w * 1000:.0f} x {2 * half_h * 1000:.0f} mm)")
 

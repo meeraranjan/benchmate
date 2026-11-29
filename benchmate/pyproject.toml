@@ -9,6 +9,7 @@ dependencies = [
     "numpy>=2.1",
     "opencv-python-headless>=4.10",
     "cyclopts>=3.0",
+    "mediapipe>=1.2.3",
 ]
 
 [project.optional-dependencies]

@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     git \
     libegl1 \
+    libgles2 \
     libgl1 \
     libglfw3 \
     libosmesa6 \

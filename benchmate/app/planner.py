@@ -36,9 +36,11 @@ from skills.tools import DECLARATIONS
 # ---- tools --------------------------------------------------------------------------------
 
 MOTION_TOOLS = {"pick_part", "place_in_bin", "deliver_to_hand", "park_arm", "hold_board"}
-# Not given to the model: stopping is code-only (§5.13), and the state block already has
-# everything get_state would return (a turn spent on it is a wasted call).
-HIDDEN_SKILL_TOOLS = {"stop_arm", "get_state"}
+# Not given to the model: stopping is code-only (§5.13); the state block already has
+# everything get_state would return (a turn spent on it is a wasted call); and handing a held
+# part over is a code step (the model picks the part, §5.9), so the model never starts a long
+# handover with deliver_to_hand.
+HIDDEN_SKILL_TOOLS = {"stop_arm", "get_state", "deliver_to_hand"}
 SKILL_DECLARATIONS = [d for d in DECLARATIONS if d["name"] not in HIDDEN_SKILL_TOOLS]
 
 APP_DECLARATIONS = [
@@ -118,8 +120,9 @@ for the TOP task frame by calling tools.
 - Pick targets: give target as {"box_2d": [ymin, xmin, ymax, xmax]} (0-1000) taken from the image
   you were just shown, and label = the part's inventory id (e.g. motor_01). Always set label.
 - New user requests: push_task (DELIVER_PART with args {"kind": ...}, or HOLD_BOARD with
-  {"tilt_deg": ...}). For DELIVER_PART, call deliver_to_hand with the part's target and label.
-  When an interrupt task is finished, complete_task it; sorting resumes automatically.
+  {"tilt_deg": ...}). For DELIVER_PART, pick_part the requested part (label = its id); handing it
+  to the person is done for you. When an interrupt task is finished, complete_task it; sorting
+  resumes automatically.
 - Failures: retry once when retry_helps is true, otherwise ask_user with short choices.
   After a result marked interrupted, look at the image again before acting.
 - Never invent items. If the image and the inventory disagree, call update_item with a reason.
@@ -424,7 +427,8 @@ def rules_turn(ctx: PlannerContext) -> list[ToolCall]:
             calls.append(ToolCall("say", {"text": f"There's no {kind} left on the table."}))
             calls.append(ToolCall("complete_task", {"frame_id": top["id"], "outcome": "failed", "note": f"no {kind} available"}))
         else:
-            calls.append(ToolCall("deliver_to_hand", {"target": {"box_2d": item["box_2d"]}, "label": item["id"]}))
+            # Pick first; the orchestrator hands the held part over (a short handover window, §5.9).
+            calls.append(ToolCall("pick_part", {"target": {"box_2d": item["box_2d"]}, "label": item["id"]}))
         return calls
     # CUSTOM and anything else the rules can't do.
     calls.append(ToolCall("say", {"text": "I can't do that one without the model."}))

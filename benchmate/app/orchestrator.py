@@ -246,6 +246,8 @@ class Orchestrator:
             if self.phase not in ACTIVE or not self.safety.state.motion_allowed:
                 self._reject(call, "skipped: motion is held")
                 continue
+            if call.name == "deliver_to_hand" and call.args.get("target") is not None:
+                call = self._split_delivery(call)
             problem = self._validate(call)
             if problem:
                 self._reject(call, problem)
@@ -302,6 +304,13 @@ class Orchestrator:
             return True
         return False
 
+    def _split_delivery(self, call: ToolCall) -> ToolCall:
+        """deliver_to_hand with a target = pick + hand over in one skill call, and the safety gate
+        checks no hands at all while a handover runs (§5.9). So pick first, with the gate fully on;
+        the hand-over of the held part follows as a code step, and only that runs with handover on."""
+        self._log("info", f"delivery split: pick {call.args.get('label')} first, then hand it over")
+        return ToolCall("pick_part", {"target": call.args["target"], "label": call.args.get("label")})
+
     def _validate(self, call: ToolCall) -> str | None:
         args = call.args
         if call.name in ("pick_part", "deliver_to_hand") and args.get("target") is not None:
@@ -313,7 +322,7 @@ class Orchestrator:
                 return f"{label} is {item.status}"
             top = self.stack.top()
             wanted = top.args.get("kind") if top is not None and top.kind == "DELIVER_PART" else None
-            if call.name == "deliver_to_hand" and wanted and item.kind != wanted:
+            if call.name in ("pick_part", "deliver_to_hand") and wanted and item.kind != wanted:
                 return f"{label} is a {item.kind}, but the person asked for a {wanted}"
         if call.name == "pick_part" and args.get("target") is None:
             return "pick_part needs a target"
@@ -373,7 +382,10 @@ class Orchestrator:
         self._note_reply()
         self.bus.publish(EventType.SKILL, "orchestrator", {"phase": "start", "tool": name, "args": args, "result": None, "ms": None})
         start = time.monotonic()
-        handover = name in ("deliver_to_hand", "hold_board", "set_down")
+        # The gate skips every hand check while handover is on (§5.9), so keep it to the hand-over
+        # itself: deliver_to_hand always runs with the part already held (see _split_delivery).
+        # HOLD_BOARD turns it on only while the arm holds still and waits (see _after_result).
+        handover = name == "deliver_to_hand"
         async with self.bench_lock:
             self._skill_running = name
             if handover:
@@ -385,10 +397,8 @@ class Orchestrator:
                           "holding": self._holding(), "retry_helps": False}
             finally:
                 self._skill_running = None
-                if name == "deliver_to_hand":
-                    self.safety.set_handover(False)  # hands allowed in the handoff zone only during the call
-            if name == "hold_board" and not result.get("success"):
-                self.safety.set_handover(False)  # a held board keeps it on until "done"
+                if handover:
+                    self.safety.set_handover(False)
         ms = round((time.monotonic() - start) * 1000)
         interrupted = self.safety.state.trips != trips_before or self.pause_count != pauses_before
         self.bus.publish(EventType.SKILL, "orchestrator", {"phase": "result", "tool": name, "args": args, "result": result,
@@ -445,6 +455,7 @@ class Orchestrator:
                 return
             elif frame.kind == "HOLD_BOARD" and name == "hold_board":
                 frame.status = "waiting_user"
+                self.safety.set_handover(True)  # the arm holds still; the person works right next to it
                 self._say("Holding it. Say done when you're finished.")
             elif frame.kind == "HOLD_BOARD" and name == "set_down":
                 self.safety.set_handover(False)
@@ -536,6 +547,7 @@ class Orchestrator:
             self._say("Nothing to finish.")
             return
         if top.kind == "HOLD_BOARD":
+            self.safety.set_handover(False)  # the arm is about to move: hand checks back on
             top.status = "active"
             top.cursor["releasing"] = True
             self.stack.update(top)

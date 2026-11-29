@@ -56,8 +56,8 @@ def test_stop_and_unknown_tools_are_rejected():
 def test_model_never_gets_stop_arm():
     planner = Planner(SETTINGS, EventBus(), client=object(), budget=Budget(SETTINGS, Path("/nonexistent/u.json")))
     names = {d.name for d in planner.turn_config.tools[0].function_declarations}
-    assert "stop_arm" not in names and "get_state" not in names
-    assert {"pick_part", "place_in_bin", "deliver_to_hand", "park_arm", "push_task", "complete_task", "ask_user", "say", "update_item"} <= names
+    assert not names & {"stop_arm", "get_state", "deliver_to_hand"}  # hand-overs are code steps (§5.9)
+    assert {"pick_part", "place_in_bin", "park_arm", "push_task", "complete_task", "ask_user", "say", "update_item"} <= names
 
 
 # ---- state block ---------------------------------------------------------------------------
@@ -240,3 +240,10 @@ async def test_contract_hooks_come_from_code_not_the_model(tmp_path):
     planner, _ = gemini(tmp_path, [json_response({"robot_scope": "Sort parts.", "human_scope": "Build", "hooks": ["juggle"]})])
     contract = await planner.propose_contract(None, [], "")
     assert contract["hooks"] == list(HOOKS) and contract["robot_scope"] == "Sort parts."
+
+
+def test_rules_start_a_delivery_with_a_pick():
+    deliver = {"id": "f2", "kind": "DELIVER_PART", "label": "DELIVER_PART(motor)", "status": "active",
+               "args": {"kind": "motor"}, "cursor": {}, "attempts": 0, "source_text": "pass me a motor"}
+    calls = rules_turn(context(top=deliver))
+    assert calls == [ToolCall("pick_part", {"target": {"box_2d": [10, 20, 30, 40]}, "label": "motor_01"})]

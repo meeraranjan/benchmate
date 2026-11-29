@@ -29,8 +29,8 @@ RUA and Gemini 4 Carbon:
 
 - It **agrees a work split** with the person (turn 0).
 - It **sorts** mixed parts (motors, wheels, a screwdriver) into bins in the background.
-- It **stops the moment a hand enters its work area**, then updates its inventory when the hand
-  leaves, because the person may have taken a part.
+- It **stops the moment a hand comes near the moving arm**, then updates its inventory when the
+  hand leaves, because the person may have taken a part.
 - It handles **interruptions**. For "pass me a yellow motor" it pauses sorting, puts a motor in
   the person's hand, and returns to the exact item it was sorting.
 - P2: "hold my board at 45°" as a third hand.
@@ -71,6 +71,8 @@ and style (did the room gasp).
   - `bench.stop()`
   - `bench.hold_motion()` and `bench.release_motion()`
   - `bench.scene_frame()`
+  - `bench.state()`: read-only. The safety gate polls it at 5 Hz for the tool position, while skills
+    run (sim-tested: median 1 ms, never over its 200 ms timeout).
 - **Never cancel a running skill's asyncio task.** To pause, hold the motion gate (§5.3). This
   keeps `bench.holding` correct.
 - **Units:** mm and degrees in `app/`. `skills/` converts to metres and radians at the RUA
@@ -102,8 +104,8 @@ Paths are relative to the workspace root. Code lives in `benchmate/`; run comman
 | `benchmate/app/standins.py` | stand-ins used only while W1/W2 pieces are missing (§5.15) | W3 |
 | `benchmate/app/console.py` | `--console`: a terminal stand-in for the HUD (prints events, takes typed commands) | W3 |
 | `benchmate/app/world_state.py` | new: Stream B inventory and reconcile | W2 |
-| `benchmate/app/safety.py` | new: frame source, MediaPipe hand gate, zone geometry, annotated frame | W2 |
-| `benchmate/config/zones.json` | new: zone polygons in table mm | W2 |
+| `benchmate/app/safety.py` | moving-bubble hand gate (arm capsule vs hand circles), fixed `arm_zone` fallback, annotated frame | W2 |
+| `benchmate/config/zones.json` | zone polygons in table mm; the gate uses only `arm_zone`, as its fallback (§5.9) | W2 |
 | `benchmate/config/settings.yaml` | new: runtime settings (§5.14) | W3 creates, all may add keys |
 | `benchmate/app/hud.py` | new: FastAPI server and `Bridge` | W4 |
 | `benchmate/static/index.html` | new: dashboard (Tailwind CDN plus vanilla JS, no build step) | W4 |
@@ -146,7 +148,8 @@ checkpoint (§8). Keep PRs small, and merge your own once tests pass.
     to the rotated, upright image. Get frames only through `bench.scene_frame()` (or
     `decode_frame`), never raw `camera_jpeg()`, or the coordinates won't line up. If the phone
     mount changes, change the rotation there and redo `map_scene.py markers` and `bins`.
-- **Safety path** (never waits for Gemini): a hand enters the zone → `safety.py` calls
+- **Safety path** (never waits for Gemini): a hand comes near the moving arm (its bubble touches the
+  arm's capsule, §5.9) → `safety.py` calls
   `bench.hold_motion("hand")` → the arm brakes and the next motion primitive blocks →
   a `SAFETY trip` event is published → the HUD turns amber. After `clear_seconds` with no hand:
   `release_motion()`, a `SAFETY clear` event, and `world.needs_reconcile = True`.
@@ -532,29 +535,53 @@ nearest box centre, within 80 on the 0–1000 scale. Items in `sorted:*`, `hande
 
 ### 5.9 Safety gate rules (`safety.py`)
 
-- **Frames:** `bench.scene_frame()` at `safety.fps` (12) via `asyncio.to_thread` for inference.
-  Never poll the wrist camera here.
-- **Detector:** MediaPipe Hand Landmarker, Tasks API, `RunningMode.VIDEO`, `num_hands=2`.
-  Landmarks checked: wrist and the five fingertips (0, 4, 8, 12, 16, 20).
-- **Geometry:** landmark pixel → table mm with `skills.scene_map.to_table(H, pixel)`, where
-  `H = scene.homography(frame)`. Hands are above the table, so expand zones by
-  `zone_margin_mm` (40).
-- **Trip:** any checked landmark inside `arm_zone`, or inside `handoff_zone` unless
-  `handover_allowed`, for `trip_frames` (2) consecutive frames. Then:
+The gate uses **moving bubbles**, not fixed zones: it trips when a hand comes near the arm, wherever
+the arm is, and ignores hands that are elsewhere on the bench (typing, wiring at the side). It
+falls back to a fixed zone only when it doesn't know where the arm is.
+
+- **Frames:** `bench.scene_frame()` at `safety.fps` (12); inference in `asyncio.to_thread`. Never the
+  wrist camera, and never the raw `camera_jpeg()` (the phone image is rotated on decode, §4).
+- **Detector:** MediaPipe Hand Landmarker, through W1's `skills.hand_tracker.HandTracker`, up to two
+  hands. **Without `skills/hand_tracker.py` no hands are detected** (`app.main` warns at startup).
+- **Geometry:** landmark pixels → table mm through `H = scene.homography(frame)` (pixels → metres,
+  × 1000).
+- **Robot bubble:** a capsule from the arm base (0, 0) to the tool's table position `tool_mm[:2]`,
+  radius `robot_radius_mm` (70).
+- **Hand bubble:** one circle per detected hand, centred on its landmarks, radius `hand_radius_mm`
+  (100), or wider if the hand's landmarks spread wider. It's generous because the camera sees the
+  hand from an angle, above the table.
+- **Arm position:** the gate reads `bench.state()` in its own loop at `state_hz` (5), at most one call
+  in flight, never cancelled. A read slower than `state_timeout_s` (0.2) counts as missed.
+- **Fallback:** when the last good reading is older than `state_stale_s` (0.6), the gate uses the
+  fixed `arm_zone` from `config/zones.json` instead (wrist and fingertips, zone grown by
+  `zone_margin_mm`, 40), so it never stops protecting. The other polygons in `zones.json`
+  (`handoff_zone`, `build_zone`, `input_mat`) are no longer used by the gate.
+- **Trip:** a hand bubble overlaps the robot capsule (or, in fallback, a landmark is in `arm_zone`)
+  for `trip_frames` (2) frames in a row. Then:
   - `await bench.hold_motion("hand")`
   - `state.hand_in_zone = True`, `trips += 1`
   - save a JPEG to `data/safety/`
   - publish `SAFETY trip`
-- **Clear:** no tripping landmark for `clear_seconds` (1.0) → `release_motion()` (only if
+- **Clear:** no tripping hand for `clear_seconds` (1.0) → `release_motion()` (only if
   `motion_allowed`, so a user pause or e-stop still holds) → `SAFETY clear` →
   `world.needs_reconcile = True`.
-- **`handover_allowed`:** the orchestrator sets it to True only while running a
-  `deliver_to_hand` call or a HOLD_BOARD frame, and False right after.
+- **`handover_allowed`: while it's on, the gate checks no hands at all.** So the orchestrator keeps
+  it as short as possible:
+  - A delivery always **picks the part first** with the gate fully on. `handover_allowed` is True
+    only during the `deliver_to_hand` call that hands over the part already held. Any
+    `deliver_to_hand` with a target is split in code into `pick_part` then the hand-over, and the
+    model isn't given `deliver_to_hand` at all.
+  - HOLD_BOARD: True only while the arm holds the board still and the frame is `waiting_user`.
+    False while the arm grasps the board, and again before it sets it down.
+- **Names:** `SafetyState.hand_in_zone` and `POST /debug/hand {"in_zone": ...}` keep their names
+  from §5.4 and §5.11; they now mean "a hand is too near the arm".
 - **Budget:** trip to `stop()` sent in under 300 ms.
-- **Testing without hands:** `SafetyGate.inject(hand_in_zone: bool)` (mock/sim only), exposed as
-  `POST /debug/hand {"in_zone": true}`.
-- **Frame source:** `FrameSource` is one of `bench` (default), `local:<index>` (laptop webcam via
-  `cv2.VideoCapture`, for W2 development) or `file:<path.mp4>`.
+- **Testing without hands:** `SafetyGate.inject(hand_in_zone: bool)` (mock and sim only), exposed as
+  `POST /debug/hand` and the console's `/hand on|off`. It latches: real detection stays off until the
+  opposite value is injected.
+- **Frame source:** `bench` (default), `local:<index>` (laptop webcam) or `file:<path.mp4>`. Webcam
+  demo with a fake sweeping arm: `uv run python -m app.safety --source local:0`.
+- **Settings:** the `safety:` block of `settings.yaml` (§5.14). All keys have defaults.
 
 ### 5.10 `get_state()` snapshot (orchestrator → HUD; `GET /state` and SSE `snapshot`)
 
@@ -642,7 +669,7 @@ class SafetyGate:
     def __init__(self, bench, bus: EventBus, world: WorldState, zones: dict, settings: dict): ...
     async def run(self) -> None                                # the 12 fps loop; never raises
     def inject(self, hand_in_zone: bool) -> None               # tests and /debug/hand
-    def latest_jpeg(self) -> bytes | None                      # annotated: zones, hand points, items, gate badge
+    def latest_jpeg(self) -> bytes | None                      # annotated: robot capsule (or arm_zone), hand circles, items, badge
     def set_handover(self, allowed: bool) -> None
 
 # app/planner.py  (W3)
@@ -704,8 +731,9 @@ response = await client.aio.models.generate_content(model=settings["model"], con
 
 **Turn rules** (enforced in code, not just the prompt):
 
-- At most **one robot-motion tool** per turn (`pick_part`, `place_in_bin`, `deliver_to_hand`,
-  `park_arm`, `hold_board`). Any extra motion calls get the error "one motion per turn".
+- At most **one robot-motion tool** per turn (`pick_part`, `place_in_bin`, `park_arm`,
+  `hold_board`). Any extra motion calls get the error "one motion per turn". `deliver_to_hand` is
+  code-only: the model picks the part, and the orchestrator hands it over (§5.9).
 - App tools are unlimited and run first.
 - `stop_arm` is **not** given to Gemini; stopping is code-only. `get_state` isn't either: the state
   block already has everything it returns, so a turn spent on it is a wasted call.
@@ -732,6 +760,7 @@ response = await client.aio.models.generate_content(model=settings["model"], con
 - **Sort mapping:** motor → motors, wheel → wheels, tool → tools.
 - **Requests and interrupts:**
   - Handle new user requests by pushing a task.
+  - For DELIVER_PART, `pick_part` the requested part; handing it over is done in code.
   - After an interrupt is done, `complete_task` it; sorting resumes automatically.
 - **Failures:**
   - Retry once when `retry_helps`, otherwise `ask_user`.
@@ -752,7 +781,17 @@ thinking_level: low
 max_output_tokens: 2048    # §5.14 said 8192; lowered to cap the cost of one call
 scene_camera: null         # null = take SceneMap.camera (phone_overhead real, sim_overhead sim)
 hud: {host: 127.0.0.1, port: 8000, video_fps: 10}
-safety: {fps: 12, trip_frames: 2, clear_seconds: 1.0, zone_margin_mm: 40, hand_model: models/hand_landmarker.task}
+safety:                    # W2's gate (AGENTS.md §5.9): moving bubbles, fixed arm_zone as fallback
+  fps: 12                  # hand-detection frames per second
+  trip_frames: 2           # consecutive tripping frames before holding the arm
+  clear_seconds: 1.0       # no tripping hand for this long before releasing
+  robot_radius_mm: 70      # robot bubble: a capsule from the base to the tool, this thick
+  hand_radius_mm: 100      # hand bubble: at least this radius around each hand's landmarks
+  state_hz: 5              # how often the gate reads bench.state() for the tool position
+  state_timeout_s: 0.2     # one state read longer than this counts as missed
+  state_stale_s: 0.6       # no fresh arm state for this long -> fall back to the fixed arm_zone
+  zone_margin_mm: 40       # fallback only: arm_zone grown by this (hands float above the table)
+  hand_model: models/hand_landmarker.task
 kinds: {motor: motors, wheel: wheels, tool: tools}
 demo: {max_items: 5}
 
@@ -771,8 +810,9 @@ budget:
   media_resolution: medium # low | medium | high
 ```
 
-`benchmate/config/zones.json` holds polygons in **table mm**, robot frame, clockwise. W2 measures
-the real ones; these are placeholders:
+`benchmate/config/zones.json` holds polygons in **table mm**, robot frame, clockwise. The safety
+gate uses only `arm_zone`, as its fallback when arm state is stale (§5.9); the others are kept for
+the table layout. W2 measures the real `arm_zone`; these are placeholders:
 
 ```json
 {
@@ -800,7 +840,7 @@ logs `stand-in: ...` at startup when it can't:
 |---|---|---|
 | `ensure_motion_gate(bench)` | W1's `hold_motion` on `BenchMate` and `MockBenchMate` | Attached only when `bench` has no `hold_motion`. It wraps each §5.3 primitive on the `bench.arm` instance (the mock's `_work`) with `await gate.wait()`, so a held skill blocks at its next primitive. Its `revision()` counts moves; W1's real one should read the station's `arms[0].revision`. Sim-tested: STOP froze the arm (0.0000 rad drift over 3 s) and `continue` resumed it. |
 | `SimpleWorld` | W2's `app/world_state.py` `WorldState` | Implements §5.5 and §5.12 minimally |
-| `NullSafety` | W2's `app/safety.py` `SafetyGate` (**on `main` since 11:24**; passes `tests/test_interfaces.py`) | Only used if `app/safety.py` is missing. No hand detection: `inject()` only |
+| `NullSafety` | W2's `app/safety.py` `SafetyGate`, the moving-bubble gate (on `main`; passes `tests/test_interfaces.py`) | Only used if `app/safety.py` is missing. No hand detection: `inject()` only |
 | `mock_detections(bench)` | `Planner.detect_items` | Mock mode only: the mock's loose items as 0–1000 boxes |
 
 **W2: what the orchestrator calls on `WorldState`**
@@ -828,10 +868,10 @@ logs `stand-in: ...` at startup when it can't:
   clearing either, it calls `bench.release_motion()` only if `state.motion_allowed`, so a hand still
   in the zone keeps the hold. Your clear path must do the same, and must set
   `world.needs_reconcile = True`.
-- `set_handover(True)` right before `deliver_to_hand`, `hold_board` and `set_down`;
-  `set_handover(False)` in a `finally` right after `deliver_to_hand`. For HOLD_BOARD it stays True
-  while the frame is `waiting_user`, and goes False when the board is set down or the frame is
-  cancelled.
+- `set_handover(True)` right before a `deliver_to_hand` (always with the part already held), and
+  `set_handover(False)` in a `finally` right after it. For HOLD_BOARD: True once `hold_board`
+  succeeds and the frame waits, False on "done" before `set_down`, on cancel and on reset. Never
+  during a pick, a place, `hold_board` or `set_down` (tested in `tests/test_orchestrator.py`).
 - `run()` is started by `main.py` next to the orchestrator; `latest_jpeg()` is the `/video` frame.
 - **Threading:** call `world.annotate(frame)` on the event loop, not inside `asyncio.to_thread`. The
   inventory changes on the loop, and reading it from a worker thread raised "dictionary changed size
@@ -871,8 +911,8 @@ logs `stand-in: ...` at startup when it can't:
 
 **Steps decided in code, not by the model** (cheaper and more reliable): placing a just-picked
 SORT_KIT part in `KIND_TO_BIN[kind]` (the fast path, skipped while messages are waiting); for
-DELIVER_PART with a part already held, delivering it if it's the right kind, otherwise putting it
-away first; popping DELIVER_PART after a verified delivery; popping SORT_KIT when nothing is left;
+DELIVER_PART, picking first (a planner `deliver_to_hand` with a target is split), then handing over
+the held part if it's the right kind, otherwise putting it away first; popping DELIVER_PART after a verified delivery; popping SORT_KIT when nothing is left;
 starting HOLD_BOARD and setting the board down on "done"; retry once, then ask. A part put away
 while an interrupt is on top still counts toward SORT_KIT `done`.
 
@@ -967,16 +1007,16 @@ true.
 **Owns:** `app/safety.py`, `app/world_state.py`, `config/zones.json`, `tests/test_world_state.py`,
 `tests/test_safety.py`.
 **Provides, first hour:** `WorldState` with all methods (§5.12) working on fake detections, and
-`SafetyGate.inject()` plus `latest_jpeg()` returning the scene with zones drawn.
+`SafetyGate.inject()` plus `latest_jpeg()` returning the scene with the bubbles drawn.
 
 | Pri | Task | Done when |
 |---|---|---|
 | P0 | `WorldState`: ids, transitions per §5.5, `apply_skill_result` for pick/place/deliver results (use the mock's `to_agent()` outputs), persist `data/world_state.json` | unit tests cover every row of §5.5 |
-| P0 | `SafetyGate.run()`: `FrameSource` (`bench`, `local:0`, `file:`), MediaPipe Tasks hand landmarker, pixel → table mm via scene homography, zone test with margin, trip/clear with hysteresis (§5.9) | with a laptop webcam (`local:0`) and a printed zone: trips within 300 ms, clears 1 s after |
+| P0 | `SafetyGate.run()`: `FrameSource` (`bench`, `local:0`, `file:`), MediaPipe Tasks hand landmarker, pixel → table mm via scene homography, robot capsule vs hand circles (fixed `arm_zone` fallback), trip/clear with hysteresis (§5.9) | with a laptop webcam (`local:0`): trips within 300 ms, clears 1 s after |
 | P0 | Call `bench.hold_motion("hand")` / `release_motion()`; respect `state.motion_allowed` and `handover_allowed`; publish `SAFETY` events; save the trip JPEG | the mock shows `motion_held` toggling; events appear on the bus |
-| P0 | `latest_jpeg()`: scene plus zone polygons (projected with `to_pixel`), hand points (red when tripping), item boxes from the inventory, small gate badge | `/video` shows it |
+| P0 | `latest_jpeg()`: scene plus the robot capsule (or `arm_zone` in fallback), hand circles (red when tripping), item boxes from the inventory, small gate badge | `/video` shows it |
 | P1 | `reconcile(detections, hand_trip_since_last)`, matching per §5.5 | a test where motor_02 vanishes after a trip → `taken_by_human` |
-| P1 | Measure the real `zones.json` with the scene map (click the corners like `map_scene.py bins`, or measure with a ruler from the base) | zone outlines match the tape on the table in `/video` |
+| P1 | Measure the real `arm_zone` (the fallback) with the scene map, or with a ruler from the base | the outline matches the table in `/video` |
 | P2 | Cheap local presence check per unsorted item: a patch diff vs the turn-0 crop, to set `needs_reconcile` without a trip | |
 
 **Test without others:** `MockBenchMate.scene_frame()` (synthetic) plus `local:0` webcam for hands.
@@ -1005,7 +1045,7 @@ runs mock bench, bus and HUD stub so W4 can connect; `Orchestrator.get_state()` 
 | P0 | `TaskStack` per §5.8, persisted | tests: push/pop restores the cursor; cancel never pops SORT_KIT |
 | P0 | `on_command`: `classify_message` → STOP/CONTROL in code (§5.7); `chat` events; 202 reply in < 50 ms | test with the mock: STOP calls `hold_motion` within 0.5 s while a skill runs |
 | P0 | `Planner.turn` with Gemini 4 Carbon (§5.13): state block plus scene image → function calls; one-motion rule; app tools | mock mode: sorts all 5 mock items with `failure_rate=0` |
-| P0 | Main loop: `bench_lock`, skill dispatch via `skills.tools.call`, `world.apply_skill_result`, interrupted flag, retry-once-then-ask, `handover_allowed` around deliver | mock with `failure_rate=0.2`: finishes or asks, never hangs |
+| P0 | Main loop: `bench_lock`, skill dispatch via `skills.tools.call`, `world.apply_skill_result`, interrupted flag, retry-once-then-ask, `handover_allowed` only around the hand-over (§5.9) | mock with `failure_rate=0.2`: finishes or asks, never hangs |
 | P0 | Interrupt flow: "pass me a motor" → `push_task(DELIVER_PART)` → deliver → `complete_task` → SORT_KIT resumes at the same cursor | mock end to end, visible in `/state` |
 | P0 | `on_estop`, `on_resume`, `on_reset` | e-stop returns only after `bench.stop()` |
 | P1 | Turn 0: `detect_items` → `world.init_from_detections` → `propose_contract` → `contract` event → wait for agree | the HUD shows the contract card; agree starts sorting |
@@ -1029,7 +1069,7 @@ pitch.
 | P0 | FastAPI endpoints per §5.11, including SSE (`snapshot` first) and MJPEG | `curl -N /stream` streams events; `/video` plays in Chrome |
 | P0 | `index.html`, 100vh 3-column dark layout (PDF "GUI side"): top bar (phase badge; safety badge green/amber-pulsing/red; RUA rev; latency); left: contract card plus Agree & Start, the stack (active amber/cyan border, paused frames dimmed with cursor); centre: `/video` plus the event stream; right: the inventory table with status pills, text input, **Resume**, big red **EMERGENCY STOP** | every element updates from SSE without a page reload |
 | P0 | Event stream shows only "agreed" events (`chat`, `task`, `skill`, `safety`, `inventory`); `log` goes to a collapsible debug panel | |
-| P0 | Table: tape the zones to match `zones.json`, 4 ArUco markers, 3 labelled bins, parts spread 4–5 cm apart on a matte mat, perfboard on the right | W2 confirms the overlay lines up |
+| P0 | Table: 4 ArUco markers, 3 labelled bins, parts spread 4–5 cm apart on a matte mat, perfboard on the right | W2 confirms the overlay lines up |
 | P1 | Voice: Web Speech API (Chrome) push-to-talk → `POST /command {"source":"voice"}` | "stop" by voice halts the arm |
 | P1 | Safety hazard thumbnail from `snapshot_jpeg`, and a metrics strip | |
 | P0 (14:30 on) | Submission: one-liner, paragraph, record the video (§9), upload **public** to YouTube, make the repo public, submit by 16:30 | links work in a private window |
@@ -1067,8 +1107,8 @@ Gemini spend for the whole plan is under $0.30.
 
 > **Safety first.** Hands are detected only when W2's `app/safety.py`, W1's `skills/hand_tracker.py`,
 > `models/hand_landmarker.task` and a real `config/scene_map.json` are all present, and `app.main`
-> prints no `NO HAND DETECTION` or `SafetyGate` stand-in line at startup. Until then, **nothing detects hands**: keep hands out of the arm zone while it moves. The one exception is
-> step 6, where an open hand waits still at the handoff spot for the delivery. One person sits at
+> prints no `NO HAND DETECTION` or `SafetyGate` stand-in line at startup. Until then, **nothing detects hands**: keep hands away from the arm while it moves. The one exception is
+> step 6, where an open hand waits still for the hand-over. One person sits at
 > the console, ready to type `stop` or `/estop`, with the arm's power cut-off within reach.
 
 **Before the slot (W1):**
@@ -1095,9 +1135,10 @@ Run everything from `benchmate/`, and keep a log of each run:
 a calibration or detection problem (W1, or the Gemini prompt); a wrong decision means the planner
 (W3). Don't retry a failed step more than twice in one slot.
 
-**Once hand detection works (see the box above):** add a hand trip (reach into the arm zone mid-move: the arm
-halts, and when the hand leaves, the reconcile marks the part you took as `taken_by_human`), and check
-that a hand in the handoff zone during step 6 does not trip it.
+**Once hand detection works (see the box above):** add a hand trip (reach towards the arm mid-move: the arm halts,
+and when the hand leaves, the reconcile marks the part you took as `taken_by_human`). Check that a hand
+working at the far side of the bench does **not** trip it, and that in step 6 a hand near the arm
+**does** trip it during the pick, but not during the hand-over.
 
 ---
 

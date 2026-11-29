@@ -578,15 +578,25 @@ falls back to a fixed zone only when it doesn't know where the arm is.
 - **Clear:** no tripping hand for `clear_seconds` (1.0) → `release_motion()` (only if
   `motion_allowed`, so a user pause or e-stop still holds) → `SAFETY clear` →
   `world.needs_reconcile = True`.
-- **`handover_allowed`: while it's on, the gate checks no hands at all.** So the orchestrator keeps
-  it as short as possible:
-  - A delivery always **picks the part first** with the gate fully on. `handover_allowed` goes True
+- **`handover_allowed` = close work, not "gate off".** Robot tasks (pick, place, park, survey) use
+  the full rules above: a hand near any part of the arm holds it. In a human-interaction task the
+  person's hand is meant to be at the gripper, so the gate guards differently (settings
+  `safety.close_*`):
+  - a hand may be within `close_tool_free_mm` (180) of the tool;
+  - a hand touching the rest of the arm (the capsule from the base to 180 mm short of the tool) trips;
+  - a hand within `close_near_tool_mm` (80) of the tool trips if the tool moves faster than
+    `close_max_speed_mm_s` (150; hand-over moves run at ~75 mm/s, full speed is ~500 mm/s), with
+    the speed taken from the `state()` readings;
+  - with no fresh arm position, any hand trips.
+  The trip reason says which rule fired (`close work: hand on the arm body`).
+  When it is on:
+  - A delivery always **picks the part first** with the full rules. `handover_allowed` goes True
     when the hand-over of the part already held starts, and stays True across failed attempts (the
     person's hand is still out next to the arm) until the delivery task ends or any other skill starts. Any
     `deliver_to_hand` with a target is split in code into `pick_part` then the hand-over, and the
     model isn't given `deliver_to_hand` at all.
-  - HOLD_BOARD: True only while the arm holds the board still and the frame is `waiting_user`.
-    False while the arm grasps the board, and again before it sets it down.
+  - HOLD_BOARD: True for `hold_board` (the person offers the board at the open jaws), while the
+    board is held and the frame is `waiting_user`, and for `set_down`.
 - **Names:** `SafetyState.hand_in_zone` and `POST /debug/hand {"in_zone": ...}` keep their names
   from §5.4 and §5.11; they now mean "a hand is too near the arm".
 - **Budget:** trip to `stop()` sent in under 300 ms.

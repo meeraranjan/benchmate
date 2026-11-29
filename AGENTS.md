@@ -138,6 +138,11 @@ checkpoint (§8). Keep PRs small, and merge your own once tests pass.
   - Real cameras: overhead `phone_overhead` (phone via LiveKit, `scripts/phone.sh`), wrist
     `wrist`.
   - Sim cameras: `sim_overhead` and `sim_wrist`.
+  - **`phone_overhead` is rotated 90° clockwise on decode** (`skills/arm.py`
+    `CAMERA_ROTATIONS` / `decode_frame`). Every pixel, `box_2d`, homography and HUD frame refers
+    to the rotated, upright image. Get frames only through `bench.scene_frame()` (or
+    `decode_frame`), never raw `camera_jpeg()`, or the coordinates won't line up. If the phone
+    mount changes, change the rotation there and redo `map_scene.py markers` and `bins`.
 - **Safety path** (never waits for Gemini): a hand enters the zone → `safety.py` calls
   `bench.hold_motion("hand")` → the arm brakes and the next motion primitive blocks →
   a `SAFETY trip` event is published → the HUD turns amber. After `clear_seconds` with no hand:
@@ -980,3 +985,6 @@ events.
 - **RUA docs vs code:** the in-repo RUA docs can lag v0.1.8. When in doubt, read the
   installed package (`.venv/lib/python3.12/site-packages/hebbian_rua/`).
 - **Gemini model id:** confirm it at the event; keep it in `settings.yaml`, never hard-coded.
+- **Phone image rotation:** `phone_overhead` frames are rotated 90° clockwise in
+  `skills/arm.py`. `scripts/phone.sh snapshot` saves the rotated image too. Never decode station
+  JPEGs yourself.

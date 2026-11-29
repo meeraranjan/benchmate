@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BenchMate</title>
+<style>
+  :root {
+    --bg: #0d1014; --panel: #151a20; --panel-2: #1c232b; --line: #27303a;
+    --text: #e6ebf0; --muted: #8a96a3; --accent: #3cc7e6;
+    --ok: #3fbf6f; --warn: #f0a92e; --danger: #e5484d; --danger-2: #b3262b;
+    --user: #1f4f66; --robot: #222a33;
+    --radius: 10px; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  button { font: inherit; color: inherit; cursor: pointer; border: 1px solid var(--line);
+           background: var(--panel-2); border-radius: 8px; padding: 7px 12px; }
+  button:hover { border-color: var(--muted); }
+  button:disabled { opacity: .45; cursor: default; }
+
+  /* ---- top bar ---- */
+  header { display: flex; align-items: center; gap: 10px; padding: 10px 16px;
+           border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+  .brand { font-weight: 700; letter-spacing: .02em; margin-right: 6px; }
+  .badge { font: 600 12px/1 var(--mono); padding: 6px 9px; border-radius: 999px;
+           border: 1px solid var(--line); background: var(--panel-2); white-space: nowrap; }
+  .badge.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, transparent); }
+  .badge.warn { color: var(--warn); border-color: var(--warn); animation: pulse 1s infinite; }
+  .badge.danger { color: #fff; background: var(--danger); border-color: var(--danger); }
+  .badge.accent { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
+  @keyframes pulse { 50% { background: color-mix(in srgb, var(--warn) 25%, transparent); } }
+  .meta { color: var(--muted); font: 12px var(--mono); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); display: inline-block; margin-right: 5px; }
+  .dot.on { background: var(--ok); }
+  .spacer { flex: 1; }
+  #estop { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 800;
+           letter-spacing: .04em; padding: 10px 18px; }
+  #estop:hover { background: var(--danger-2); }
+  #estop kbd { font: 11px var(--mono); opacity: .75; margin-left: 6px; }
+
+  #banner { display: none; background: var(--danger); color: #fff; padding: 8px 16px; font-weight: 600; }
+  #banner.show { display: block; }
+
+  /* ---- layout ---- */
+  main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(320px, 1fr);
+         gap: 12px; padding: 12px 16px; }
+  .col { min-height: 0; display: flex; flex-direction: column; gap: 12px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+           display: flex; flex-direction: column; min-height: 0; }
+  .panel > h2 { margin: 0; padding: 9px 12px; font-size: 12px; font-weight: 600; color: var(--muted);
+                text-transform: uppercase; letter-spacing: .08em; border-bottom: 1px solid var(--line);
+                display: flex; justify-content: space-between; align-items: center; }
+
+  /* ---- video ---- */
+  .video { position: relative; aspect-ratio: 16 / 9; background: #000; border-radius: 0 0 var(--radius) var(--radius);
+           display: grid; place-items: center; color: var(--muted); overflow: hidden; }
+  .video img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+
+  /* ---- activity stream ---- */
+  #activity { flex: 1; overflow-y: auto; padding: 6px 0; font: 12.5px/1.5 var(--mono); }
+  .ev { display: grid; grid-template-columns: 64px 74px 1fr; gap: 8px; padding: 3px 12px; }
+  .ev .t { color: var(--muted); }
+  .ev .k { font-weight: 600; }
+  .ev.skill .k { color: var(--accent); } .ev.task .k { color: #b58cff; }
+  .ev.inventory .k { color: #7fd1a8; } .ev.safety .k { color: var(--warn); }
+  .ev.phase .k { color: var(--muted); } .ev.fail .m { color: var(--danger); }
+  .ev img { display: block; max-width: 160px; margin-top: 4px; border-radius: 6px; border: 1px solid var(--warn); }
+  details.debug { border-top: 1px solid var(--line); }
+  details.debug summary { padding: 7px 12px; color: var(--muted); font-size: 12px; cursor: pointer; }
+  #debuglog { max-height: 150px; overflow-y: auto; margin: 0; padding: 0 12px 8px; font: 11.5px/1.45 var(--mono);
+              color: var(--muted); white-space: pre-wrap; }
+  #debuglog .error { color: var(--danger); } #debuglog .warn { color: var(--warn); }
+
+  /* ---- chat ---- */
+  #chat { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .msg { max-width: 85%; padding: 8px 11px; border-radius: 12px; background: var(--robot); word-wrap: break-word; }
+  .msg.user { align-self: flex-end; background: var(--user); border-bottom-right-radius: 4px; }
+  .msg.robot { align-self: flex-start; border-bottom-left-radius: 4px; }
+  .msg .who { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+  .msg.system { align-self: center; background: none; color: var(--muted); font-size: 12px; padding: 2px; }
+  .msg.card { border: 1px solid var(--accent); }
+  .msg.question { border: 1px solid var(--warn); }
+  .choices { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .choices button { padding: 5px 10px; font-size: 13px; }
+  .choices button.primary { background: var(--accent); border-color: var(--accent); color: #002430; font-weight: 700; }
+  .card dl { margin: 6px 0 0; display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-size: 13px; }
+  .card dt { color: var(--muted); }
+  .card dd { margin: 0; }
+  .empty { color: var(--muted); text-align: center; margin: auto; font-size: 13px; }
+
+  form.composer { display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--line); }
+  form.composer input { flex: 1; min-width: 0; background: var(--bg); color: var(--text); border: 1px solid var(--line);
+                        border-radius: 8px; padding: 9px 11px; font: inherit; }
+  form.composer input:focus { outline: none; border-color: var(--accent); }
+  form.composer button[type=submit] { background: var(--accent); border-color: var(--accent); color: #002430; font-weight: 700; }
+  .quick { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 10px 10px; }
+  .quick button { font-size: 12.5px; padding: 5px 10px; }
+  .quick button.stop { color: var(--warn); border-color: var(--warn); }
+
+  #toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--panel-2);
+           border: 1px solid var(--danger); color: var(--text); padding: 9px 14px; border-radius: 8px;
+           opacity: 0; transition: opacity .2s; pointer-events: none; max-width: calc(100% - 32px); }
+  #toast.show { opacity: 1; }
+
+  @media (max-width: 860px) {
+    body { overflow: auto; }
+    main { grid-template-columns: 1fr; }
+    #activity { max-height: 260px; }
+    #chat { min-height: 320px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">BenchMate</span>
+  <span id="phase" class="badge accent" title="Phase">—</span>
+  <span id="safety" class="badge" title="Motion gate">—</span>
+  <span class="meta"><span id="conn" class="dot"></span><span id="connText">connecting</span></span>
+  <span class="meta" id="latency" title="Last Gemini call / last reply"></span>
+  <span class="spacer"></span>
+  <button id="reset" title="Start a new task session">Reset</button>
+  <button id="resume" title="Continue after a stop, or finish a waiting task">Resume</button>
+  <button id="estop" title="Emergency stop (Esc)">EMERGENCY STOP<kbd>Esc</kbd></button>
+</header>
+<div id="banner" role="alert"></div>
+
+<main>
+  <section class="col">
+    <div class="panel">
+      <h2>Camera</h2>
+      <div class="video"><span>No video</span><img id="video" alt=""></div>
+    </div>
+    <div class="panel" style="flex:1">
+      <h2>Live activity <span class="meta" id="evcount"></span></h2>
+      <div id="activity"></div>
+      <details class="debug"><summary>Debug log</summary><pre id="debuglog"></pre></details>
+    </div>
+  </section>
+
+  <section class="col">
+    <div class="panel" style="flex:1">
+      <h2>Chat</h2>
+      <div id="chat"><div class="empty" id="chatEmpty">Say hello, or ask for a part.</div></div>
+      <div class="quick">
+        <button type="button" class="stop" data-say="stop">Stop</button>
+        <button type="button" data-say="continue">Continue</button>
+        <button type="button" data-say="pass me a motor">Pass me a motor</button>
+        <button type="button" data-say="never mind">Never mind</button>
+      </div>
+      <form class="composer" id="composer" autocomplete="off">
+        <input id="text" placeholder="Type a command… (e.g. pass me a wheel)" maxlength="500">
+        <button type="submit">Send</button>
+      </form>
+    </div>
+  </section>
+</main>
+<div id="toast" role="status"></div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const ui = { chat: $("chat"), activity: $("activity"), debug: $("debuglog") };
+  const S = { seen: new Set(), maxId: 0, safety: {}, phase: null, contractShown: false, events: 0 };
+
+  // ---- HTTP ------------------------------------------------------------------------------
+  function describe(detail) {
+    if (!detail) return "";
+    if (Array.isArray(detail)) return detail.map((d) => d.msg || JSON.stringify(d)).join("; ");
+    return typeof detail === "string" ? detail : JSON.stringify(detail);
+  }
+  async function post(path, body) {
+    let res;
+    try {
+      res = await fetch(path, {
+        method: "POST",
+        headers: body ? { "Content-Type": "application/json" } : {},
+        body: body ? JSON.stringify(body) : undefined,
+      });
+    } catch (err) {
+      throw new Error("server unreachable");
+    }
+    let data = null;
+    try { data = await res.json(); } catch {}
+    if (!res.ok) {
+      const err = new Error(describe(data && data.detail) || (data && data.error) || res.statusText);
+      err.code = data && data.error; err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  async function sendCommand(text, source = "text") {
+    text = (text || "").trim();
+    if (!text) return;
+    try { return await post("/command", { text, source }); }
+    catch (err) { toast(`Not sent: ${err.message}`); throw err; }
+  }
+
+  // ---- small UI helpers ------------------------------------------------------------------
+  let toastTimer;
+  function toast(text) {
+    const el = $("toast"); el.textContent = text; el.classList.add("show");
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("show"), 3500);
+  }
+  function banner(text) { const b = $("banner"); b.textContent = text || ""; b.classList.toggle("show", !!text); }
+  function clock(ts) { return new Date((ts || Date.now() / 1000) * 1000).toLocaleTimeString([], { hour12: false }); }
+  function el(tag, cls, text) { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; }
+  function stickToBottom(box, fn) {
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    fn(); if (atBottom) box.scrollTop = box.scrollHeight;
+  }
+  function addChat(node) {
+    $("chatEmpty")?.remove();
+    stickToBottom(ui.chat, () => ui.chat.appendChild(node));
+  }
+
+  // ---- top bar ---------------------------------------------------------------------------
+  function setPhase(phase) {
+    S.phase = phase; const b = $("phase"); b.textContent = phase || "—";
+    b.className = "badge " + (phase === "ESTOPPED" ? "danger" : phase === "PAUSED" || phase === "AWAITING_USER" ? "warn" : "accent");
+  }
+  function setSafety(patch) {
+    Object.assign(S.safety, patch);
+    const s = S.safety, b = $("safety");
+    if (s.estop) { b.textContent = "E-STOP"; b.className = "badge danger"; }
+    else if (s.hand_in_zone) { b.textContent = "HAND IN ZONE"; b.className = "badge warn"; }
+    else if (s.user_paused) { b.textContent = "PAUSED"; b.className = "badge warn"; }
+    else { b.textContent = "MOTION OK"; b.className = "badge ok"; }
+  }
+  function setConn(on) {
+    $("conn").classList.toggle("on", on);
+    $("connText").textContent = on ? "live" : "reconnecting…";
+  }
+  function setLatency(geminiMs, replyMs) {
+    const parts = [];
+    if (geminiMs != null) parts.push(`gemini ${(geminiMs / 1000).toFixed(1)}s`);
+    if (replyMs != null) parts.push(`reply ${replyMs}ms`);
+    if (parts.length) $("latency").textContent = parts.join(" · ");
+  }
+
+  // ---- chat renderers --------------------------------------------------------------------
+  function renderChat(p, ts) {
+    const role = p.role === "user" ? "user" : "robot";
+    const m = el("div", "msg " + role);
+    const who = role === "user" ? (p.source === "voice" ? "You (voice)" : "You") : "BenchMate";
+    m.appendChild(el("div", "who", `${who} · ${clock(ts)}`));
+    m.appendChild(el("div", null, p.text));
+    addChat(m);
+  }
+
+  function renderQuestion(p) {
+    if (p.resolved) {
+      document.querySelectorAll(`[data-qid="${CSS.escape(p.id)}"] button`).forEach((b) => (b.disabled = true));
+      return;
+    }
+    if (document.querySelector(`[data-qid="${CSS.escape(p.id)}"]`)) return;
+    const m = el("div", "msg robot question"); m.dataset.qid = p.id;
+    m.appendChild(el("div", "who", "BenchMate asks"));
+    m.appendChild(el("div", null, p.text));
+    const row = el("div", "choices");
+    for (const choice of p.choices || []) {
+      const btn = el("button", null, choice); btn.type = "button";
+      btn.onclick = () => sendCommand(choice, "button").catch(() => {});
+      row.appendChild(btn);
+    }
+    m.appendChild(row); addChat(m);
+  }
+
+  function renderContract(p) {
+    if (p.agreed) {
+      document.querySelectorAll(".card .agree").forEach((b) => { b.disabled = true; b.textContent = "Agreed"; });
+      return;
+    }
+    const m = el("div", "msg robot card");
+    m.appendChild(el("div", "who", "Proposed work split"));
+    const dl = el("dl");
+    for (const [k, v] of [["Robot", p.robot_scope], ["You", p.human_scope], ["Say", (p.hooks || []).join(" · ")]]) {
+      dl.appendChild(el("dt", null, k)); dl.appendChild(el("dd", null, v || "—"));
+    }
+    m.appendChild(dl);
+    const row = el("div", "choices");
+    const agree = el("button", "primary agree", "Agree & Start"); agree.type = "button";
+    agree.onclick = () => sendCommand("agree and start", "button").catch(() => {});
+    row.appendChild(agree); m.appendChild(row); addChat(m);
+    S.contractShown = true;
+  }
+
+  // ---- activity renderers ----------------------------------------------------------------
+  function argText(args) {
+    return Object.values(args || {}).map((v) => (typeof v === "object" ? JSON.stringify(v) : v)).join(", ");
+  }
+  function activity(type, label, text, ts, opts = {}) {
+    const row = el("div", "ev " + type + (opts.fail ? " fail" : ""));
+    row.appendChild(el("span", "t", clock(ts)));
+    row.appendChild(el("span", "k", label));
+    const m = el("span", "m", text);
+    if (opts.img) { const img = el("img"); img.src = opts.img; img.alt = "hazard snapshot"; m.appendChild(img); }
+    row.appendChild(m);
+    stickToBottom(ui.activity, () => ui.activity.appendChild(row));
+    while (ui.activity.childElementCount > 400) ui.activity.firstElementChild.remove();
+    $("evcount").textContent = `${++S.events} events`;
+  }
+
+  function renderSkill(p, ts) {
+    const call = `${p.tool}(${argText(p.args)})`;
+    if (p.phase === "start") return activity("skill", "skill", `▶ ${call}`, ts);
+    const r = p.result || {};
+    const ok = r.success ?? r.ok ?? false;
+    const secs = p.ms != null ? ` (${(p.ms / 1000).toFixed(1)} s)` : "";
+    const extra = p.interrupted ? " · interrupted by safety stop" : "";
+    activity("skill", "skill", `${ok ? "✓" : "✗"} ${call} → ${r.code || (ok ? "ok" : "failed")}${secs}${extra}`, ts, { fail: !ok });
+  }
+
+  const SAFETY_TEXT = { trip: "hand in zone, arm holding", clear: "zone clear, motion released",
+                        estop: "EMERGENCY STOP", estop_cleared: "e-stop cleared" };
+  function renderSafety(p, ts) {
+    const patch = { trip: { hand_in_zone: true }, clear: { hand_in_zone: false },
+                    estop: { estop: true }, estop_cleared: { estop: false } }[p.state] || {};
+    setSafety(patch);
+    let img = null;
+    if (p.snapshot_jpeg) img = p.snapshot_jpeg.startsWith("/") ? p.snapshot_jpeg : `/data/safety/${p.snapshot_jpeg}`;
+    activity("safety", "safety", `${SAFETY_TEXT[p.state] || p.state}${p.reason ? " · " + p.reason : ""}`, ts,
+             { fail: p.state === "estop", img });
+  }
+
+  function debugLine(level, text, ts) {
+    const line = el("div", level, `${clock(ts)} [${level}] ${text}`);
+    stickToBottom(ui.debug, () => ui.debug.appendChild(line));
+    while (ui.debug.childElementCount > 300) ui.debug.firstElementChild.remove();
+    if (level === "error") toast(text);
+  }
+
+  // ---- snapshot --------------------------------------------------------------------------
+  function applySnapshot(st) {
+    setPhase(st.phase);
+    S.safety = {}; setSafety(st.safety || {});
+    setLatency(st.latency_ms, st.metrics && st.metrics.reply_ms_last);
+    if (st.question) renderQuestion(st.question);
+    if (st.contract && !st.contract.agreed && !S.contractShown && st.phase === "NEGOTIATING") renderContract(st.contract);
+    if (st.safety && st.safety.estop) banner("Emergency stop is active. Press Resume to clear it, or Reset for a new session.");
+    else banner("");
+  }
+
+  function clearAll() {
+    S.seen.clear(); S.maxId = 0; S.events = 0; S.contractShown = false;
+    ui.chat.replaceChildren(el("div", "empty", "Say hello, or ask for a part.")); ui.chat.firstChild.id = "chatEmpty";
+    ui.activity.replaceChildren(); ui.debug.replaceChildren(); $("evcount").textContent = "";
+  }
+
+  // ---- event dispatch --------------------------------------------------------------------
+  function handle(e) {
+    if (e.type === "snapshot") {
+      if (e.id < S.maxId) clearAll();  // the server restarted: event ids began again at 1
+      S.maxId = Math.max(S.maxId, e.id);
+      return applySnapshot(e.payload || {});
+    }
+    if (S.seen.has(e.id)) return;  // replayed history overlaps the live queue
+    S.seen.add(e.id); S.maxId = Math.max(S.maxId, e.id);
+    const p = e.payload || {};
+    switch (e.type) {
+      case "chat": return renderChat(p, e.ts);
+      case "question": return renderQuestion(p);
+      case "contract": return renderContract(p);
+      case "phase":
+        setPhase(p.to);
+        if (p.to === "ESTOPPED") banner("Emergency stop is active. Press Resume to clear it, or Reset for a new session.");
+        else if (p.from === "ESTOPPED") banner("");
+        if (p.to === "PAUSED") setSafety({ user_paused: true });
+        else if (p.from === "PAUSED") setSafety({ user_paused: false });
+        return activity("phase", "phase", `${p.from} → ${p.to}${p.reason ? " · " + p.reason : ""}`, e.ts);
+      case "task": {
+        const f = p.frame || {};
+        return activity("task", "task", `${p.op} ${f.label || f.kind}${f.status ? " [" + f.status + "]" : ""}`, e.ts,
+                        { fail: p.op === "failed" });
+      }
+      case "skill": return renderSkill(p, e.ts);
+      case "inventory": {
+        const it = p.item || {};
+        return activity("inventory", "inventory", `${it.id}: ${p.from || "new"} → ${it.status}${p.reason ? " · " + p.reason : ""}`, e.ts);
+      }
+      case "safety": return renderSafety(p, e.ts);
+      case "metric": if (p.name === "reply_ms_last") setLatency(null, Math.round(p.value)); return;
+      case "log": return debugLine(p.level || "info", p.text || "", e.ts);
+    }
+  }
+
+  function connect() {
+    const es = new EventSource("/stream");
+    es.onopen = () => setConn(true);
+    es.onerror = () => setConn(false);  // EventSource retries on its own
+    es.onmessage = (m) => {
+      let e; try { e = JSON.parse(m.data); } catch { return; }
+      try { handle(e); } catch (err) { console.error("event render failed", e, err); }
+    };
+  }
+
+  // ---- video -----------------------------------------------------------------------------
+  function startVideo() {
+    const img = $("video");
+    img.onerror = () => { img.style.visibility = "hidden"; setTimeout(startVideo, 3000); };
+    img.onload = () => { img.style.visibility = "visible"; };
+    img.style.visibility = "visible";
+    img.src = "/video?t=" + Date.now();
+  }
+
+  // ---- controls --------------------------------------------------------------------------
+  async function estop() {
+    const btn = $("estop");
+    btn.firstChild.textContent = "STOPPING…";
+    try {
+      await post("/estop");
+      btn.firstChild.textContent = "STOPPED";
+    } catch (err) {
+      banner(`E-STOP NOT CONFIRMED (${err.message}). Use the hardware stop.`);
+      btn.firstChild.textContent = "EMERGENCY STOP";
+      return;
+    }
+    setTimeout(() => (btn.firstChild.textContent = "EMERGENCY STOP"), 1500);
+  }
+
+  $("estop").onclick = estop;
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") { ev.preventDefault(); estop(); } });
+
+  $("resume").onclick = async () => {
+    try { await post("/resume"); } catch (err) { toast(`Resume failed: ${err.message}`); }
+  };
+  $("reset").onclick = async () => {
+    if (!confirm("Start a new session? The task stack is cleared and the parts are detected again.")) return;
+    try { await post("/reset"); toast("Resetting…"); }
+    catch (err) { toast(err.code === "reset_in_progress" ? "A reset is already running." : `Reset failed: ${err.message}`); }
+  };
+
+  $("composer").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const input = $("text"), text = input.value;
+    if (!text.trim()) return;
+    input.value = "";
+    try { await sendCommand(text, "text"); } catch { input.value = text; }  // put it back to retry
+  };
+  document.querySelectorAll(".quick [data-say]").forEach((b) => {
+    b.onclick = () => sendCommand(b.dataset.say, "button").catch(() => {});
+  });
+
+  // voice.js calls these: benchmate.sendCommand(text, "voice"), benchmate.estop()
+  window.benchmate = { sendCommand, estop };
+
+  setSafety({});
+  connect();
+  startVideo();
+})();
+</script>
+<script src="/static/voice.js" defer></script>
+</body>
+</html>

@@ -82,6 +82,46 @@ The sim scene has five parts (one stacked on another), three trays, four table m
 slanted "phone" camera (`sim_overhead`), the wrist camera (`sim_wrist`) and a skin-coloured
 bowl standing in for an open hand (test scripts place it via `/tmp/bm-sim/hand.json`).
 
+## Run the app (backend + HUD)
+
+One process serves both. The FastAPI backend (`app/api/routes.py`) also serves the frontend
+(`static/index.html`), so there is no separate frontend server or build step.
+
+```sh
+cd benchmate
+# FastAPI and uvicorn aren't in pyproject.toml yet, so add them for this run:
+uv run --with fastapi --with "uvicorn[standard]" python -m app.main --mode mock
+# or, with pip:  pip install -r ../requirements.txt && python -m app.main --mode mock
+```
+
+Open <http://127.0.0.1:8000>. In `mock` mode a fake orchestrator (`stubs/fake_orchestrator.py`)
+stands in for the robot and Gemini. Say "agree" to start a pretend sorting run, then try
+"pass me a motor", "stop", "continue", the E-stop button (or Esc) and Reset.
+`--mode sim|real` will work once `app/orchestrator.py` is wired into `app/main.py`.
+
+| Route | | What it does |
+|---|---|---|
+| `GET /` | | the HUD |
+| `POST /command` | 202 | `{"text": str, "source": "text"\|"voice"\|"button"}` → `{"accepted", "kind", "verb"}` |
+| `POST /resume` | 202 | continue after a stop, or finish a waiting task |
+| `POST /estop` | 200 | returned only after the arm stopped; 504/500 means **not confirmed** |
+| `POST /reset` | 202 | new task session, runs in the background (409 while one is running) |
+| `GET /state` | | the current state snapshot |
+| `GET /stream` | | SSE: a snapshot, recent history, then every bus event |
+| `GET /video` | | MJPEG camera feed (alias `/video_feed`) |
+| `POST /debug/hand` | 202 | `{"in_zone": bool}`: fake a hand in the zone (mock/sim only) |
+| `GET /docs` | | interactive API docs |
+
+Errors are always JSON: `{"error": "<code>", "detail": ...}`, e.g. `invalid_request` (422),
+`command_timeout` (504), `reset_in_progress` (409).
+
+Quick check from a terminal:
+
+```sh
+curl -N http://127.0.0.1:8000/stream &
+curl -X POST http://127.0.0.1:8000/command -H 'content-type: application/json' -d '{"text":"agree"}'
+```
+
 ## Skills: inputs and outputs
 
 ### Calling them

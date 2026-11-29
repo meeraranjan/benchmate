@@ -94,10 +94,11 @@ Paths are relative to the workspace root. Code lives in `benchmate/`; run comman
 | `benchmate/stubs/mock_robot.py` | done; W1 keeps it in step with `api.py` | W1 |
 | `benchmate/scripts/`, `benchmate/sim/`, `benchmate/config/scene_map.json`, `wrist_camera.json` | calibration and sim | W1 |
 | `benchmate/app/contracts.py`, `tests/test_contracts.py` | **in repo**, identical to §5.4, tested | changes need the whole team |
-| `benchmate/app/main.py` | new: wires everything, CLI `--mode mock\|sim\|real` | W3 |
+| `benchmate/app/main.py` | new: wires everything, CLI `--mode mock\|sim\|real`, `--planner fake\|gemini\|hybrid` | W3 |
 | `benchmate/app/orchestrator.py` | new: phases, message routing, the main loop, `get_state()` | W3 |
 | `benchmate/app/planner.py` | new: Gemini 4 Carbon turns, app tools, `detect_items()` | W3 |
 | `benchmate/app/task_stack.py` | new: Stream A | W3 |
+| `benchmate/app/standins.py` | stand-ins used only while W1/W2 pieces are missing (§5.15) | W3 |
 | `benchmate/app/world_state.py` | new: Stream B inventory and reconcile | W2 |
 | `benchmate/app/safety.py` | new: frame source, MediaPipe hand gate, zone geometry, annotated frame | W2 |
 | `benchmate/config/zones.json` | new: zone polygons in table mm | W2 |
@@ -523,8 +524,9 @@ nearest box centre, within 80 on the 0–1000 scale. Items in `sorted:*`, `hande
   safety stop: re-check the scene"; it doesn't count as an attempt.
 - **Reconcile first:** if `world.needs_reconcile`, run `detect_items(scene)` →
   `world.reconcile(...)` before the next planner turn.
-- **SORT_KIT cursor:** `{"done", "total", "current"}`. `total` = items that were `unsorted` at
-  agree time, minus those taken by the human.
+- **SORT_KIT cursor:** `{"done", "total", "current"}`. `total` = parts sorted so far + parts
+  still `unsorted` + the one in the gripper, recomputed after every result and reconcile. So parts
+  taken by the human, handed over or marked missing drop out of it.
 
 ### 5.9 Safety gate rules (`safety.py`)
 
@@ -566,7 +568,7 @@ nearest box centre, within 80 on the 0–1000 scale. Items in `sorted:*`, `hande
   "inventory": [{"id": "motor_01", "kind": "motor", "status": "sorted:motors", "box_2d": [400, 520, 470, 600], "table_mm": [261, 85], "updated_ts": 1795912410.2, "note": "placed"}],
   "holding": null,
   "question": null,
-  "metrics": {"parts_sorted": 3, "tasks_done": 1, "safety_trips": 1, "reply_ms_last": 420, "reply_ms_avg": 510, "model_calls": 14},
+  "metrics": {"parts_sorted": 3, "tasks_done": 1, "safety_trips": 1, "reply_ms_last": 420, "reply_ms_avg": 510, "model_calls": 14, "est_cost_usd": 0.21},
   "logs": ["10:41:02 pick_part motor_01 → ok (18.2 s)"]
 }
 ```
@@ -614,6 +616,7 @@ class TaskStack:
     def push(self, frame: TaskFrame) -> TaskFrame
     def pop(self, status: str = "done") -> TaskFrame | None   # re-activates the frame below
     def top(self) -> TaskFrame | None
+    def top_interrupt(self) -> TaskFrame | None                # the top frame unless it is SORT_KIT
     def find(self, frame_id: str) -> TaskFrame | None
     def update(self, frame: TaskFrame) -> None                 # publishes TASK op="update"
     def frames(self) -> list[TaskFrame]                        # top first
@@ -641,13 +644,14 @@ class SafetyGate:
     def set_handover(self, allowed: bool) -> None
 
 # app/planner.py  (W3)
-class Planner:
-    calls: int; last_ms: int
-    def __init__(self, settings: dict, bus: EventBus): ...
+class Planner:                                                # Gemini; RulePlanner has the same surface, no model
+    calls: int; last_ms: int; needs_image: bool; budget: Budget | None
+    def __init__(self, settings: dict, bus: EventBus, *, mode="gemini"|"hybrid", client=None, budget=None): ...
     async def detect_items(self, scene_jpeg: bytes) -> list[dict]   # [{"kind","box_2d"}], structured output
     async def propose_contract(self, scene_jpeg: bytes, items: list[InventoryItem], user_goal: str) -> dict
     async def turn(self, context: PlannerContext) -> list[ToolCall]  # function calls from one generate_content
     # PlannerContext / ToolCall are W3-internal dataclasses in planner.py (not shared contracts)
+def make_planner(settings, bus, kind: "fake"|"gemini"|"hybrid", detect_fn=None)  # fake = RulePlanner
 
 # app/orchestrator.py  (W3)
 class Orchestrator:
@@ -671,11 +675,12 @@ from skills.tools import DECLARATIONS
 
 tools = [types.Tool(function_declarations=[
     types.FunctionDeclaration(name=d["name"], description=d["description"], parameters_json_schema=d["parameters"])
-    for d in DECLARATIONS + APP_DECLARATIONS])]
+    for d in SKILL_DECLARATIONS + APP_DECLARATIONS])]  # SKILL_DECLARATIONS = DECLARATIONS minus stop_arm, get_state
 config = types.GenerateContentConfig(
     system_instruction=SYSTEM_PROMPT, tools=tools,
-    thinking_config=types.ThinkingConfig(thinking_level="low"), max_output_tokens=8192,
-    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True))
+    thinking_config=types.ThinkingConfig(thinking_level="low"), max_output_tokens=settings["max_output_tokens"],
+    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+    media_resolution="MEDIA_RESOLUTION_MEDIUM")  # from settings budget.media_resolution
 client = genai.Client()  # GEMINI_API_KEY from .env
 response = await client.aio.models.generate_content(model=settings["model"], contents=[...], config=config)
 ```
@@ -700,7 +705,9 @@ response = await client.aio.models.generate_content(model=settings["model"], con
 - At most **one robot-motion tool** per turn (`pick_part`, `place_in_bin`, `deliver_to_hand`,
   `park_arm`, `hold_board`). Any extra motion calls get the error "one motion per turn".
 - App tools are unlimited and run first.
-- `stop_arm` is **not** given to Gemini; stopping is code-only.
+- `stop_arm` is **not** given to Gemini; stopping is code-only. `get_state` isn't either: the state
+  block already has everything it returns, so a turn spent on it is a wasted call.
+- At most one `say` per turn (extras are dropped). A reply with text and no calls becomes one `say`.
 
 **Per-turn `contents`** (rebuilt each turn; no long history):
 
@@ -736,15 +743,30 @@ response = await client.aio.models.generate_content(model=settings["model"], con
 `benchmate/config/settings.yaml`:
 
 ```yaml
-mode: mock                 # mock | sim | real   (CLI --mode overrides)
-model: gemini-4-carbon
+mode: mock                 # mock | sim | real   (--mode overrides)
+planner: fake              # fake | gemini        (--planner overrides; real Gemini is opt-in to save credit)
+model: gemini-4-carbon     # confirm the exact id in AI Studio
 thinking_level: low
-max_output_tokens: 8192
+max_output_tokens: 2048    # §5.14 said 8192; lowered to cap the cost of one call
 scene_camera: null         # null = take SceneMap.camera (phone_overhead real, sim_overhead sim)
 hud: {host: 127.0.0.1, port: 8000, video_fps: 10}
 safety: {fps: 12, trip_frames: 2, clear_seconds: 1.0, zone_margin_mm: 40, hand_model: models/hand_landmarker.task}
 kinds: {motor: motors, wheel: wheels, tool: tools}
 demo: {max_items: 5}
+
+# Gemini spend guards (we have ~$50 of credit in total, shared by the team).
+budget:
+  price_in_per_m: 2.0      # USD per million input tokens (confirm in AI Studio; reportedly doubles on 1 Dec)
+  price_out_per_m: 10.0    # USD per million output tokens, thinking included
+  session_usd: 3.0         # stop calling Gemini after this much in one run of app.main
+  total_usd: 35.0          # stop after this much across runs on this machine (data/usage.json)
+  min_interval_s: 1.0      # at least this long between planner calls
+  max_calls_per_min: 20
+  max_consecutive_errors: 3
+  call_timeout_s: 20
+  image_max_px: 768        # scene JPEG long side sent to Gemini
+  image_quality: 70
+  media_resolution: medium # low | medium | high
 ```
 
 `benchmate/config/zones.json` holds polygons in **table mm**, robot frame, clockwise. W2 measures
@@ -760,6 +782,86 @@ the real ones; these are placeholders:
 ```
 
 The bins come from `config/scene_map.json` (`SceneMap.bins`), not from `zones.json`.
+
+`max_output_tokens` is 2048, not the 8192 first planned: thinking tokens are billed as output,
+and we have about $50 of credit in total (§5.15).
+
+### 5.15 Stream A integration notes (W3, as built)
+
+What the orchestrator and planner actually call on other streams' objects, and what they expect
+back. Build your side to this. If you need it changed, tell W3.
+
+**Stand-ins** (`app/standins.py`). `app/main.py` uses the real module when it can be imported, and
+logs `stand-in: ...` at startup when it can't:
+
+| Stand-in | Replaced by | Notes |
+|---|---|---|
+| `ensure_motion_gate(bench)` | W1's `hold_motion` on `BenchMate` and `MockBenchMate` | Attached only when `bench` has no `hold_motion`. It wraps each §5.3 primitive on the `bench.arm` instance (the mock's `_work`) with `await gate.wait()`, so a held skill blocks at its next primitive. Its `revision()` counts moves; W1's real one should read the station's `arms[0].revision`. Sim-tested: STOP froze the arm (0.0000 rad drift over 3 s) and `continue` resumed it. |
+| `SimpleWorld` | W2's `app/world_state.py` `WorldState` | Implements §5.5 and §5.12 minimally |
+| `NullSafety` | W2's `app/safety.py` `SafetyGate` | No hand detection: `inject()` only, plus `latest_jpeg()` with the inventory drawn |
+| `mock_detections(bench)` | `Planner.detect_items` | Mock mode only: the mock's loose items as 0–1000 boxes |
+
+**W2: what the orchestrator calls on `WorldState`**
+- `apply_skill_result(tool, args, result)` after **every** skill call except `get_state`. `result`
+  is `SkillResult.to_agent()`, without `extra` or `interrupted`. Calls rejected by the turn rules
+  never reach it.
+- **`args["label"]` is always the inventory id** for `pick_part` and for `deliver_to_hand` with a
+  target. The orchestrator rejects those calls when the label isn't a known id, or the item is
+  `held_by_gripper`, `handed_to_human` or `taken_by_human`. `deliver_to_hand` without a target hands
+  over the `held_by_gripper` item. `place_in_bin` acts on the `held_by_gripper` item;
+  `result["part"]["in_bin"]` is the bin.
+- `init_from_detections(...)` at turn 0 and on `/reset`; `items("unsorted")`, `items()`, `get(id)`;
+  `set_status(...)` for Gemini's `update_item` (it must raise `KeyError` or `ValueError` on bad
+  input; the orchestrator reports that back to the model).
+- **Reconcile:** at the top of the loop, when `world.needs_reconcile` is true and the arm may move,
+  the orchestrator sets `world.needs_reconcile = False` (one attempt per trip), runs `detect_items`,
+  then `world.reconcile(detections, hand_trip_since_last=<safety.state.trips changed since the last
+  reconcile>)`. If detection fails, reconcile is skipped: the orchestrator never passes `[]` for a
+  failed detection.
+
+**W2: what the orchestrator does with `SafetyGate`**
+- Reads `state.trips` (interrupted flags, reconcile) and `state.motion_allowed`: no planner turn and
+  no skill starts while motion isn't allowed.
+- Writes `state.user_paused` (STOP / continue) and `state.estop` (e-stop / continue / reset). When
+  clearing either, it calls `bench.release_motion()` only if `state.motion_allowed`, so a hand still
+  in the zone keeps the hold. Your clear path must do the same, and must set
+  `world.needs_reconcile = True`.
+- `set_handover(True)` right before `deliver_to_hand`, `hold_board` and `set_down`;
+  `set_handover(False)` in a `finally` right after `deliver_to_hand`. For HOLD_BOARD it stays True
+  while the frame is `waiting_user`, and goes False when the board is set down or the frame is
+  cancelled.
+- `run()` is started by `main.py` next to the orchestrator; `latest_jpeg()` is the `/video` frame.
+
+**W4: the HUD**
+- `get_state()` follows §5.10, plus `metrics.est_cost_usd` (estimated Gemini spend this session).
+- The orchestrator does **not** publish the user's `chat` event; the HUD does (§5.6). The orchestrator
+  publishes every robot `chat`, `phase`, `question`, `contract`, `skill`, `metric` (`reply_ms`) and
+  `safety` `estop` / `estop_cleared` event.
+- `skill` result payloads carry an extra `"interrupted": bool` (§5.8).
+- `on_command` returns `{"accepted", "kind", "verb"}`. For STOP it returns after `bench.stop()`
+  (about 100 ms in the sim), so the 202 means "stopped".
+- Question choice buttons send the choice text through `/command`. Choices avoid control words
+  ("try again", "skip this part", "put it in the bin"), so they arrive as answers.
+- `on_debug_hand_fn` is `None` in real mode: never fake a hand on the real arm.
+
+**Steps decided in code, not by the model** (cheaper and more reliable): placing a just-picked
+SORT_KIT part in `KIND_TO_BIN[kind]` (the fast path, skipped while messages are waiting); for
+DELIVER_PART with a part already held, delivering it if it's the right kind, otherwise putting it
+away first; popping DELIVER_PART after a verified delivery; popping SORT_KIT when nothing is left;
+starting HOLD_BOARD and setting the board down on "done"; retry once, then ask. A part put away
+while an interrupt is on top still counts toward SORT_KIT `done`.
+
+**Gemini budget** (we have about $50 of credit in total, on one shared key):
+- `--planner fake` (no model) is the default. Tests never touch the network.
+- Every call goes through `Budget`: token counts from `usage_metadata` × `budget.price_*` →
+  `session_usd` and `total_usd`, the total kept in `data/usage.json` (per machine; the AI Studio
+  usage page is the shared truth).
+- Past a cap, no more calls: turns fall back to the rules planner, with one robot `chat` saying so,
+  and detection is skipped.
+- Also at least `min_interval_s` between calls and at most `max_calls_per_min`. The planner runs
+  only when something changed, never on an idle tick. After 3 errors in a row it asks the person.
+- In the sim, a full sort of 2 parts made 0 model calls with `fake`. With `gemini`, expect about
+  1 call per part plus 2 at turn 0 and 1 per reconcile.
 
 ---
 
@@ -779,11 +881,17 @@ uv run pytest tests/test_*.py   # fast tests
 
 | Mode | Command | Needs |
 |---|---|---|
-| mock | `uv run python -m app.main --mode mock` | nothing (synthetic scene, fake hand via `/debug/hand`) |
-| sim | `sim/setup.sh` (once), `sim/up.sh`, then `uv run python -m app.main --mode sim` | MuJoCo; `BenchMate.connect(sim=True)` |
-| real | RUA station running with the SO-101 profile and LiveKit cameras, then `uv run python -m app.main --mode real` | calibrated arm, `phone_overhead` and `wrist` cameras, scene map, zones |
+| mock | `uv run python -m app.main --mode mock` (add `--planner gemini` to spend credit on real turns) | nothing (synthetic scene, fake hand via `/debug/hand`) |
+| sim | `sim/setup.sh` (once), `sim/up.sh`, then `uv run python -m app.main --mode sim --planner hybrid` | MuJoCo; `BenchMate.connect(sim=True)`; a Gemini key (detection) |
+| real | RUA station running with the SO-101 profile and LiveKit cameras, then `uv run python -m app.main --mode real --planner gemini` | calibrated arm, `phone_overhead` and `wrist` cameras, scene map, zones |
 
 Then open <http://127.0.0.1:8000>.
+
+`--planner`: `fake` = rules only, no model calls (the default; in mock mode it "detects" from the
+mock's own item list). `gemini` = Gemini plans every turn. `hybrid` = Gemini only for
+`detect_items` and the contract, rules for turns (about 3–5× fewer calls). The fast Stream A
+checks: `uv run pytest tests/test_task_stack.py tests/test_planner.py tests/test_orchestrator.py
+tests/test_main.py`; on the sim: `uv run python tests/sim_orchestrator.py` (no model calls).
 
 **Only one process may hold the arm lease.** Stop `app.main` before running
 `tests/sim_*.py` or `scripts/*`.

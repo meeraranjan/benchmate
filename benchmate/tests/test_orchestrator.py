@@ -1,0 +1,207 @@
+"""The orchestrator end to end on the mock robot with the rules planner: no sim, no API."""
+
+import asyncio
+import time
+from contextlib import asynccontextmanager
+
+import pytest
+
+from app.contracts import EventType, Phase
+from app.main import load_settings, session
+
+
+async def until(predicate, timeout=10.0, step=0.01):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(step)
+    raise AssertionError("timed out waiting")
+
+
+@asynccontextmanager
+async def running(tmp_path, *, failure_rate=0.0, delay=0.0, seed=1):
+    settings = load_settings()
+    async with session(settings, "mock", "fake", data_dir=tmp_path, failure_rate=failure_rate, delay=delay, seed=seed) as s:
+        s.orchestrator.tick = 0.02
+        tasks = [asyncio.create_task(s.orchestrator.run()), asyncio.create_task(s.safety.run())]
+        await until(lambda: s.orchestrator.contract["robot_scope"])
+        try:
+            yield s
+        finally:
+            s.orchestrator.stop_loop()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def skill_starts(s):
+    return [e for e in s.bus.history if e.type == EventType.SKILL and e.payload["phase"] == "start"]
+
+
+async def test_turn_zero_and_sort_everything(tmp_path):
+    async with running(tmp_path) as s:
+        o = s.orchestrator
+        assert o.phase == Phase.NEGOTIATING
+        assert len(s.world.items("unsorted")) == 5
+        assert any(e.type == EventType.CONTRACT for e in s.bus.history)
+        reply = await o.on_command("Agree and start", "button")
+        assert reply == {"accepted": True, "kind": "control", "verb": "agree"}
+        await until(lambda: o.phase == Phase.DONE)
+        assert all(i.status.startswith("sorted:") for i in s.world.items())
+        assert all(i.status == f"sorted:{i.kind}s" for i in s.bench.items)
+        assert o.metrics["parts_sorted"] == 5 and o.stack.top() is None
+        assert o.planner.calls == 0  # the rules planner makes no model calls
+        # every place went through the fast path: one planner decision (the pick) per part
+        tools = [e.payload["tool"] for e in skill_starts(s)]
+        assert tools.count("pick_part") == 5 and tools.count("place_in_bin") == 5
+
+
+async def test_random_failures_finish_or_ask_never_hang(tmp_path):
+    async with running(tmp_path, failure_rate=0.3, seed=7) as s:
+        o = s.orchestrator
+        await o.on_command("agree", "button")
+        deadline = time.monotonic() + 20
+        while o.phase != Phase.DONE:
+            assert time.monotonic() < deadline, f"hung in {o.phase}"
+            if o.question:
+                await o.on_command("try again", "button")
+            await asyncio.sleep(0.02)
+        assert len(s.world.items("unsorted")) == 0
+
+
+async def test_stop_is_fast_holds_motion_and_continue_resumes(tmp_path):
+    async with running(tmp_path, delay=0.6) as s:
+        o = s.orchestrator
+        await o.on_command("agree", "button")
+        await until(lambda: o.bench_lock.locked())  # a skill is running
+        started = time.monotonic()
+        reply = await o.on_command("stop!", "voice")
+        assert time.monotonic() - started < 0.5
+        assert reply["kind"] == "stop"
+        assert s.bench.motion_held and s.safety.state.user_paused and o.phase == Phase.PAUSED
+        # the in-flight skill was not cancelled: it returns, and nothing new starts while paused
+        await until(lambda: not o.bench_lock.locked(), timeout=3)
+        starts = len(skill_starts(s))
+        await asyncio.sleep(1.0)
+        assert len(skill_starts(s)) == starts
+        await o.on_command("continue", "button")
+        assert not s.bench.motion_held and o.phase == Phase.SORTING
+        await until(lambda: o.phase == Phase.DONE, timeout=20)
+        interrupted = [e for e in s.bus.history if e.type == EventType.SKILL and e.payload.get("interrupted")]
+        assert interrupted, "the result that overlapped the stop is flagged interrupted"
+
+
+async def test_interrupt_delivers_then_resumes_sorting(tmp_path):
+    async with running(tmp_path, delay=0.05) as s:
+        o = s.orchestrator
+        await o.on_command("agree", "button")
+        sort_id = o.stack.top().id
+        await until(lambda: o.stack.top().cursor.get("done", 0) >= 2)
+        reply = await o.on_command("pass me the screwdriver please", "text")
+        assert reply["kind"] == "request"
+        await until(lambda: any(f.kind == "DELIVER_PART" for f in o.stack.frames()))
+        assert o.phase == Phase.ASSISTING
+        assert o.stack.frames()[1].id == sort_id and o.stack.frames()[1].status == "paused"
+        await until(lambda: o.stack.top() is not None and o.stack.top().kind == "SORT_KIT")
+        resumed = o.stack.top()
+        assert resumed.id == sort_id and resumed.status == "active" and resumed.cursor["done"] >= 2
+        await until(lambda: o.phase == Phase.DONE)
+        assert s.world.get("tool_01").status == "handed_to_human"
+        done = [e.payload["frame"] for e in s.bus.history if e.type == EventType.TASK and e.payload["op"] == "done"]
+        assert [f["kind"] for f in done] == ["DELIVER_PART", "SORT_KIT"]
+        assert done[-1]["cursor"]["done"] == 4 and done[-1]["cursor"]["total"] == 4
+
+
+async def test_hand_trip_then_reconcile_marks_taken(tmp_path):
+    async with running(tmp_path, delay=0.2) as s:
+        o = s.orchestrator
+        await o.on_command("agree", "button")
+        await until(lambda: o.stack.top().cursor.get("done", 0) >= 1)
+        s.safety.inject(True)
+        await until(lambda: s.bench.motion_held)
+        assert s.safety.state.trips == 1 and not s.safety.state.motion_allowed
+        next(i for i in s.bench.items if i.id == "wheel_02").status = "taken"  # the person takes it
+        await asyncio.sleep(0.3)
+        s.safety.inject(False)
+        await until(lambda: s.world.get("wheel_02").status == "taken_by_human")
+        await until(lambda: o.phase == Phase.DONE, timeout=20)
+        done = [e.payload["frame"] for e in s.bus.history if e.type == EventType.TASK and e.payload["op"] == "done"]
+        assert done[-1]["cursor"] == {"done": 4, "total": 4, "current": None}
+
+
+async def test_estop_returns_after_stop_and_continue_clears(tmp_path):
+    async with running(tmp_path) as s:
+        o = s.orchestrator
+        stopped = []
+        original = s.bench.stop
+
+        async def slow_stop():
+            await asyncio.sleep(0.2)
+            stopped.append(True)
+            return await original()
+
+        s.bench.stop = slow_stop
+        await o.on_estop()
+        assert stopped and o.phase == Phase.ESTOPPED and s.safety.state.estop and s.bench.motion_held
+        await o.on_command("agree", "button")
+        assert o.phase == Phase.ESTOPPED  # nothing but continue/reset leaves it
+        await o.on_resume()
+        assert not s.safety.state.estop and o.phase == Phase.NEGOTIATING and not s.bench.motion_held
+
+
+async def test_cancel_never_pops_sort_kit_and_done_needs_a_waiting_frame(tmp_path):
+    async with running(tmp_path, delay=0.3) as s:
+        o = s.orchestrator
+        await o.on_command("agree", "button")
+        await o.on_command("never mind", "text")
+        assert o.stack.top().kind == "SORT_KIT"
+        await o.on_command("done", "text")
+        assert o.stack.top().kind == "SORT_KIT"
+        chats = [e.payload["text"] for e in s.bus.history if e.type == EventType.CHAT]
+        assert "Nothing to cancel." in chats and "Nothing to finish." in chats
+
+
+async def test_reset_starts_a_new_session(tmp_path):
+    async with running(tmp_path, delay=0.05) as s:
+        o = s.orchestrator
+        await o.on_command("agree", "button")
+        await until(lambda: o.stack.top().cursor.get("done", 0) >= 1)
+        await o.on_reset()
+        assert o.phase == Phase.NEGOTIATING and o.stack.top() is None
+        await until(lambda: o.contract["robot_scope"] and not o._need_turn0)
+        assert not o.contract["agreed"]
+
+
+async def test_negotiating_request_reproposes_the_contract(tmp_path):
+    async with running(tmp_path) as s:
+        o = s.orchestrator
+        await o.on_command("Sort these please. I'm wiring on the green perfboard", "voice")
+        await until(lambda: "perfboard" in o.contract["human_scope"])
+        assert o.phase == Phase.NEGOTIATING
+
+
+async def test_get_state_matches_the_hud_contract(tmp_path):
+    async with running(tmp_path, delay=0.05) as s:
+        o = s.orchestrator
+        await o.on_command("agree", "button")
+        await until(lambda: o.stack.top() is not None and o.stack.top().cursor.get("current"))
+        state = o.get_state()
+        assert set(state) == {"phase", "rua_revision", "latency_ms", "safety", "contract", "task_stack", "inventory",
+                              "holding", "question", "metrics", "logs"}
+        assert set(state["safety"]) == {"hand_in_zone", "estop", "user_paused", "handover_allowed", "trips", "motion_allowed"}
+        assert set(state["contract"]) == {"agreed", "robot_scope", "human_scope", "hooks"}
+        assert {"parts_sorted", "tasks_done", "safety_trips", "reply_ms_last", "reply_ms_avg", "model_calls"} <= set(state["metrics"])
+        frame = state["task_stack"][0]
+        assert {"id", "kind", "label", "status", "args", "cursor", "attempts", "source_text", "created_ts"} <= set(frame)
+        item = state["inventory"][0]
+        assert set(item) == {"id", "kind", "status", "box_2d", "table_mm", "updated_ts", "note"}
+        assert isinstance(state["rua_revision"], int) and isinstance(state["logs"], list)
+        assert s.safety.latest_jpeg() is None or s.safety.latest_jpeg()[:2] == b"\xff\xd8"
+
+
+@pytest.mark.parametrize("text", ["stop", "wait a sec", "hold on", "freeze"])
+async def test_stop_words_pause(tmp_path, text):
+    async with running(tmp_path) as s:
+        await s.orchestrator.on_command(text, "text")
+        assert s.orchestrator.phase == Phase.PAUSED and s.bench.motion_held

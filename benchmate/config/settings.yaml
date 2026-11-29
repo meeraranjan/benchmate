@@ -1,0 +1,25 @@
+# BenchMate runtime settings (AGENTS.md §5.14). CLI flags override these.
+mode: mock                 # mock | sim | real   (--mode overrides)
+planner: fake              # fake | gemini        (--planner overrides; real Gemini is opt-in to save credit)
+model: gemini-4-carbon     # confirm the exact id in AI Studio
+thinking_level: low
+max_output_tokens: 2048    # §5.14 said 8192; lowered to cap the cost of one call
+scene_camera: null         # null = take SceneMap.camera (phone_overhead real, sim_overhead sim)
+hud: {host: 127.0.0.1, port: 8000, video_fps: 10}
+safety: {fps: 12, trip_frames: 2, clear_seconds: 1.0, zone_margin_mm: 40, hand_model: models/hand_landmarker.task}
+kinds: {motor: motors, wheel: wheels, tool: tools}
+demo: {max_items: 5}
+
+# Gemini spend guards (we have ~$50 of credit in total, shared by the team).
+budget:
+  price_in_per_m: 2.0      # USD per million input tokens (confirm in AI Studio; reportedly doubles on 1 Dec)
+  price_out_per_m: 10.0    # USD per million output tokens, thinking included
+  session_usd: 3.0         # stop calling Gemini after this much in one run of app.main
+  total_usd: 35.0          # stop after this much across runs on this machine (data/usage.json)
+  min_interval_s: 1.0      # at least this long between planner calls
+  max_calls_per_min: 20
+  max_consecutive_errors: 3
+  call_timeout_s: 20
+  image_max_px: 768        # scene JPEG long side sent to Gemini
+  image_quality: 70
+  media_resolution: medium # low | medium | high

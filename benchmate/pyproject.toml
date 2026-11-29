@@ -9,6 +9,11 @@ dependencies = [
     "numpy>=2.1",
     "opencv-python-headless>=4.10",
     "cyclopts>=3.0",
+    "fastapi>=0.165.0",
+    "uvicorn[standard]>=0.55.0",
+    "pyyaml>=6.0.4",
+    "mediapipe>=1.2.3",
+    "python-dotenv>=1.2.4",
 ]
 
 [project.optional-dependencies]
@@ -25,7 +30,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["skills", "stubs"]
+packages = ["app", "skills", "stubs"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

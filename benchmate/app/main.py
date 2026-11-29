@@ -58,6 +58,20 @@ def optional(module: str, attr: str) -> Any:
         raise
 
 
+def safety_settings(settings: dict, mode: str, data_dir: Path) -> dict:
+    """Settings for W2's SafetyGate, with this mode's scene map and absolute paths.
+
+    The gate reads `scene_map_path` (default config/scene_map.json); in sim mode the map is
+    config/sim_scene_map.json, and without the right map it has no geometry, so no hand could trip it.
+    """
+    safety = dict(settings.get("safety", {}))
+    model = Path(safety.get("hand_model", "models/hand_landmarker.task"))
+    safety["hand_model"] = str(model if model.is_absolute() else ROOT / model)
+    return {**settings, "safety": safety,
+            "scene_map_path": str(ROOT / "config" / ("sim_scene_map.json" if mode == "sim" else "scene_map.json")),
+            "safety_dir": str(data_dir / "safety")}
+
+
 @asynccontextmanager
 async def connect_bench(mode: str, log, *, failure_rate: float = 0.0, delay: float = 1.0, seed: int | None = None):
     if mode == "mock":
@@ -107,7 +121,7 @@ async def session(settings: dict, mode: str, planner_kind: str, *, data_dir: Pat
         if SafetyGate is None:
             SafetyGate = NullSafety
             fallbacks.append("SafetyGate (W2): no hand detection, /debug/hand only")
-        safety = SafetyGate(bench, bus, world, load_zones(), settings)
+        safety = SafetyGate(bench, bus, world, load_zones(), safety_settings(settings, mode, data_dir))
         detect_fn = (lambda: mock_detections(bench)) if mode == "mock" else None
         if planner_kind == "fake" and mode != "mock":
             fallbacks.append("planner fake outside mock mode: no detector, so the inventory starts empty")

@@ -10,6 +10,7 @@ with that choice. Lines starting with "/" are console commands (see HELP).
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 
 from app.contracts import Event, EventType
@@ -151,23 +152,38 @@ class Console:
         """Read lines from stdin until /quit (or end of input) without blocking the loop."""
         loop = asyncio.get_running_loop()
         lines: asyncio.Queue[str | None] = asyncio.Queue()
+        fd = sys.stdin.fileno()
+        pending = b""
 
         def readable() -> None:
-            text = sys.stdin.readline()
-            lines.put_nowait(text if text else None)
+            # Read the raw bytes and split lines ourselves. sys.stdin.readline() would pull every
+            # waiting line into Python's buffer but return only one, and the fd would not signal
+            # again: pasted (or piped) lines got stuck until more input arrived.
+            nonlocal pending
+            data = os.read(fd, 65536)
+            if not data:
+                if pending:
+                    lines.put_nowait(pending.decode(errors="replace"))
+                    pending = b""
+                lines.put_nowait(None)
+                return
+            pending += data
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                lines.put_nowait(line.decode(errors="replace"))
 
-        loop.add_reader(sys.stdin.fileno(), readable)
+        loop.add_reader(fd, readable)
         try:
             while True:
                 line = await lines.get()
                 if line is None:  # end of input (a pipe ran out): keep the app running
-                    loop.remove_reader(sys.stdin.fileno())
+                    loop.remove_reader(fd)
                     await asyncio.Event().wait()
                 if not await self.handle(line):
                     return
         finally:
             try:
-                loop.remove_reader(sys.stdin.fileno())
+                loop.remove_reader(fd)
             except (ValueError, OSError):
                 pass
 

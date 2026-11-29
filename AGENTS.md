@@ -1041,6 +1041,44 @@ events.
 
 **Real-arm slots:** W1 until 12:00, then turns of 20 minutes or less, booked in the team chat.
 
+### 8.1 First real-arm run of the full app (Stream A)
+
+A minimal test plan that fits in one 20-minute slot. Each step must pass before the next one.
+Gemini spend for the whole plan is under $0.30.
+
+> **Safety first.** Until W2's `app/safety.py` exists, real mode runs with the `NullSafety` stand-in.
+> **Nothing detects hands**: keep hands out of the arm zone while it moves. The one exception is
+> step 6, where an open hand waits still at the handoff spot for the delivery. One person sits at
+> the console, ready to type `stop` or `/estop`, with the arm's power cut-off within reach.
+
+**Before the slot (W1):**
+- The arm is calibrated and moves to home under RUA.
+- `curl http://127.0.0.1:8792/cameras` lists `phone_overhead` and `wrist`.
+- `config/wrist_camera.json` and `config/scene_map.json` exist (real, not `sim_*`).
+- The bins are mapped as `motors`, `wheels`, `tools`.
+- Nothing else holds the lease: no `tests/sim_*.py`, `scripts/*` or other `app.main` running.
+
+Run everything from `benchmate/`, and keep a log of each run:
+`... --console | tee data/real_$(date +%H%M).log`
+
+| # | Do | Pass when |
+|---|---|---|
+| 1 | One motor on the mat. `uv run python -m app.main --mode real --planner hybrid --console` | Turn 0 lists exactly `motor_01` (`/state`). Hybrid: Gemini only detects (~$0.006). |
+| 2 | Type `agree` | The arm picks the motor and puts it in `motors`; `[skill] ... -> ok` twice; `robot> All sorted.` |
+| 3 | `/reset` with two parts on the mat, `agree`, then type `stop` mid-pick | The arm halts within 0.5 s and stays still for 5 s. `continue` resumes it; that result shows `INTERRUPTED`. |
+| 4 | During the next move, type `/estop`, then `continue` | The command returns only once the arm has stopped; phase `ESTOPPED`, then sorting resumes. |
+| 5 | `/quit`. Three parts (motor, wheel, screwdriver). Restart with `--planner gemini` and `agree` | Gemini picks each part with sensible targets; every part ends in its bin; cost lines ≈ $0.006 per turn. |
+| 6 | `/reset`, `agree`. After the first part, type `pass me the screwdriver`, then hold a flat, open hand still near the arm, ≤ 5 cm above the table | `DELIVER_PART(tool)` is pushed, and the screwdriver lands in your hand (or you're asked to open your hand: `no_hand`, and the arm keeps holding it). Then `SORT_KIT` resumes at the same count. |
+| 7 | Once only: the §9 demo, without the hand-gate step | It runs start to finish. Note the total time per part for the video cut. |
+
+**If something goes wrong:** type `stop`, then `/state`, and save the log. A wrong pick target means
+a calibration or detection problem (W1, or the Gemini prompt); a wrong decision means the planner
+(W3). Don't retry a failed step more than twice in one slot.
+
+**Later, when W2's `SafetyGate` lands:** add a hand trip (reach into the arm zone mid-move: the arm
+halts, and when the hand leaves, the reconcile marks the part you took as `taken_by_human`), and check
+that a hand in the handoff zone during step 6 does not trip it.
+
 ---
 
 ## 9. Demo script (video and live)

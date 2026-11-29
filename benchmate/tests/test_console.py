@@ -60,3 +60,24 @@ async def test_state_summary(tmp_path):
     async with await make(tmp_path) as s:
         summary = Console(s, "mock", colour=False).state_summary()
         assert summary.startswith("phase IDLE") and "model calls 0" in summary
+
+
+async def test_lines_that_arrive_together_are_all_handled(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    read_end, write_end = os.pipe()
+    monkeypatch.setattr(sys, "stdin", os.fdopen(read_end, "r"))
+    async with await make(tmp_path) as s:
+        c = Console(s, "mock", colour=False)
+        seen = []
+
+        async def record(line):
+            seen.append(line.strip())
+            return line.strip() != "/quit"
+
+        c.handle = record
+        os.write(write_end, b"/state\n/hand off\nagree\n/quit\n")  # one chunk, as when pasted or piped
+        await asyncio.wait_for(c.read_input(), 2)
+        assert seen == ["/state", "/hand off", "agree", "/quit"]
+    os.close(write_end)

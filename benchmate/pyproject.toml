@@ -14,6 +14,8 @@ dependencies = [
     "pyyaml>=6.0.4",
     "mediapipe>=1.2.3",
     "python-dotenv>=1.2.4",
+    # The planner is core to the app; devcontainer post-create.sh syncs without extras.
+    "google-genai>=1.0",
 ]
 
 [project.optional-dependencies]

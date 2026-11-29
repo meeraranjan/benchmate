@@ -48,7 +48,11 @@ async def test_bridge_is_wired_to_the_orchestrator(tmp_path, monkeypatch):
 
 async def test_stand_ins_are_used_and_reported(tmp_path):
     async with session(load_settings(), "mock", "fake", data_dir=tmp_path, delay=0.0) as s:
-        assert any("motion gate" in f for f in s.fallbacks) == (optional("app.safety", "SafetyGate") is None or True)
+        from stubs.mock_robot import MockBenchMate
+
+        assert ("motion gate (W1)" in s.fallbacks) == (not hasattr(MockBenchMate, "hold_motion"))
+        assert ("WorldState (W2)" in s.fallbacks) == (optional("app.world_state", "WorldState") is None)
+        assert any(f.startswith("SafetyGate (W2)") for f in s.fallbacks) == (optional("app.safety", "SafetyGate") is None)
         assert hasattr(s.bench, "hold_motion") and hasattr(s.bench, "release_motion")
         assert isinstance(s.bus, EventBus)
 
@@ -56,3 +60,15 @@ async def test_stand_ins_are_used_and_reported(tmp_path):
 def test_optional_returns_none_only_for_a_missing_module():
     assert optional("app.does_not_exist", "X") is None
     assert optional("app.contracts", "EventBus") is EventBus
+
+
+def test_safety_settings_pick_the_scene_map_for_the_mode(tmp_path):
+    from app.main import ROOT, safety_settings
+
+    settings = load_settings()
+    sim = safety_settings(settings, "sim", tmp_path)
+    real = safety_settings(settings, "real", tmp_path)
+    assert sim["scene_map_path"].endswith("config/sim_scene_map.json")
+    assert real["scene_map_path"].endswith("config/scene_map.json")
+    assert sim["safety"]["hand_model"].startswith(str(ROOT)) and sim["safety_dir"] == str(tmp_path / "safety")
+    assert settings["safety"]["hand_model"] == "models/hand_landmarker.task"  # the shared settings are not changed

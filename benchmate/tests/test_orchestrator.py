@@ -223,3 +223,96 @@ async def test_message_arriving_while_the_turn_is_built_is_not_dropped(tmp_path)
         o.inbox.append({"text": "pass me a motor", "source": "text"})
         await o._planner_turn()
         assert [m["text"] for m in o.inbox] == ["pass me a wheel"]  # seen-by-planner one consumed, late one kept
+
+
+def record_handover(s, *methods):
+    """Wrap bench methods to record whether handover was allowed when each one ran."""
+    seen = []
+    for name in methods:
+        original = getattr(s.bench, name)
+
+        async def wrapped(*args, _name=name, _original=original, **kwargs):
+            seen.append((_name, s.safety.state.handover_allowed))
+            return await _original(*args, **kwargs)
+
+        setattr(s.bench, name, wrapped)
+    return seen
+
+
+async def test_delivery_picks_with_the_gate_fully_on_then_hands_over(tmp_path):
+    async with running(tmp_path, delay=0.05) as s:
+        o = s.orchestrator
+        seen = record_handover(s, "pick", "deliver", "place")
+        await o.on_command("agree", "button")
+        await until(lambda: o.stack.top().cursor.get("done", 0) >= 1)
+        await o.on_command("pass me the screwdriver", "text")
+        await until(lambda: o.phase == Phase.DONE)
+        assert ("deliver", True) in seen  # the hand-over itself runs with handover on
+        assert all(not allowed for name, allowed in seen if name != "deliver"), seen  # every pick and place: gate on
+        assert not s.safety.state.handover_allowed
+        tools = [(e.payload["tool"], e.payload["args"].get("target") is None)
+                 for e in s.bus.history if e.type == EventType.SKILL and e.payload["phase"] == "start"]
+        assert ("deliver_to_hand", True) in tools  # always with the part already held
+        assert ("deliver_to_hand", False) not in tools
+
+
+async def test_a_planner_delivery_with_a_target_is_split_into_pick_then_hand_over(tmp_path):
+    from app.contracts import TaskFrame
+    from app.planner import ToolCall
+
+    async with running(tmp_path) as s:
+        o = s.orchestrator
+        await o.on_command("agree", "button")
+        await o.on_command("stop", "text")  # freeze the loop so this test drives the steps
+        o.phase = Phase.ASSISTING
+        s.safety.state.user_paused = False
+        s.bench.release_motion()
+        o.stack.push(TaskFrame("DELIVER_PART", {"kind": "tool"}, "pass me the screwdriver"))
+        seen = record_handover(s, "pick", "deliver")
+        box = s.world.get("tool_01").box_2d
+        await o._execute([ToolCall("deliver_to_hand", {"target": {"box_2d": box}, "label": "tool_01"})])
+        assert seen == [("pick", False)] and o._holding() == "tool_01"
+        call = o._code_step(o.stack.top())
+        assert call == ToolCall("deliver_to_hand", {"label": "tool_01"})
+        await o._execute([call])
+        assert seen[-1] == ("deliver", True) and s.world.get("tool_01").status == "handed_to_human"
+
+
+async def test_a_delivery_pick_of_the_wrong_kind_is_rejected(tmp_path):
+    from app.contracts import TaskFrame
+    from app.planner import ToolCall
+
+    async with running(tmp_path) as s:
+        o = s.orchestrator
+        await o.on_command("agree", "button")
+        await o.on_command("stop", "text")
+        o.stack.push(TaskFrame("DELIVER_PART", {"kind": "tool"}, "pass me the screwdriver"))
+        problem = o._validate(ToolCall("pick_part", {"target": {"box_2d": [1, 2, 3, 4]}, "label": "motor_01"}))
+        assert problem == "motor_01 is a motor, but the person asked for a tool"
+
+
+async def test_hold_board_handover_only_while_the_arm_waits(tmp_path):
+    from skills.results import SkillResult
+
+    async with running(tmp_path, delay=0.05) as s:
+        o = s.orchestrator
+        calls = []
+
+        async def hold_board(tilt_deg):
+            calls.append(("hold_board", s.safety.state.handover_allowed))
+            return SkillResult(True, "ok", "holding the board")
+
+        async def set_down():
+            calls.append(("set_down", s.safety.state.handover_allowed))
+            return SkillResult(True, "ok", "set the board down")
+
+        s.bench.hold_board, s.bench.set_down = hold_board, set_down
+        await o.on_command("agree", "button")
+        await until(lambda: o.stack.top().cursor.get("done", 0) >= 1)
+        await o.on_command("hold my board at 30 degrees", "text")
+        await until(lambda: o.stack.top() is not None and o.stack.top().status == "waiting_user")
+        assert s.safety.state.handover_allowed  # the person works next to a still arm
+        await o.on_command("done", "text")
+        await until(lambda: o.stack.top() is not None and o.stack.top().kind == "SORT_KIT")
+        assert calls == [("hold_board", False), ("set_down", False)]  # the arm never moves with hand checks off
+        assert not s.safety.state.handover_allowed

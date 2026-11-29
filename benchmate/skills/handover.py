@@ -31,7 +31,12 @@ from skills.scene_map import CalibratedScene
 
 STILL_FRAMES, STILL_PX = 4, 12  # phone frames the palm must stay within STILL_PX for
 GUESS_PALM_Z = 0.03  # for aiming the look pose only
-LOOK_BACK, LOOK_Z, LOOK_TILTS = 0.10, 0.16, (35, 25, 45, 15)  # metres short of the hand, degrees
+# Far enough back that the hand is AHEAD of the held part in the wrist image, not under it
+# (MediaPipe needs to see the palm). Second entry: further back still, if the first fails.
+LOOK_POSES = ((0.15, 0.18), (0.20, 0.20))  # (metres short of the hand, height)
+LOOK_TILTS = (35, 25, 45, 15)  # degrees
+WRIST_TRIES_S = 2.0  # keep trying MediaPipe on wrist frames this long per look pose
+MAX_MISSED = 3  # phone frames the hand may drop out of while we check it is still
 MAX_RAY_MISS = 0.060  # landmark rays from the two cameras must pass this close (25 mm was too strict live)
 PALM_Z_RANGE = (-0.01, 0.15)
 ABOVE_GAP = 0.06  # part bottom above the palm when the agent takes over
@@ -77,17 +82,28 @@ def closest_point(o1, d1, o2, d2) -> tuple[np.ndarray, float]:
     return (p1 + p2) / 2, float(np.linalg.norm(p1 - p2))
 
 
-REACH = (0.12, 0.40)  # metres from the arm base: a hand offered for a handover is in here
+REACH = (0.12, 0.47)  # metres from the arm base: a hand offered for a handover is in here
+REACH_PALM_Z = 0.06  # palm height assumed for the reach test (a hand held out, not resting)
+nearest_out_of_reach: float | None = None  # last distance of a hand seen but out of reach, metres
 
 
 def offered(scene: CalibratedScene, hands: list) -> list:
     """Hands whose palm is within the arm's reach: ignores people typing or working elsewhere."""
-    keep = []
+    global nearest_out_of_reach
+    keep, outside = [], []
     for hand in hands:
-        xy = on_plane(*scene_ray(scene, _palm_pixels(hand).mean(axis=0)), GUESS_PALM_Z)[:2]
-        if REACH[0] <= np.linalg.norm(xy) <= REACH[1]:
-            keep.append(hand)
-    return keep
+        xy = on_plane(*scene_ray(scene, _palm_pixels(hand).mean(axis=0)), REACH_PALM_Z)[:2]
+        distance = float(np.linalg.norm(xy))
+        (keep if REACH[0] <= distance <= REACH[1] else outside).append((hand, distance))
+    nearest_out_of_reach = min((d for _, d in outside), default=None)
+    return [hand for hand, _ in keep]
+
+
+def no_hand_reason() -> str:
+    if nearest_out_of_reach is not None and nearest_out_of_reach > REACH[1]:
+        return (f"hand seen {nearest_out_of_reach * 1000:.0f} mm from the arm base, beyond its reach"
+                f" ({REACH[1] * 1000:.0f} mm): bring it closer")
+    return "no open hand within reach seen by the phone"
 
 
 def _table_xy(scene: CalibratedScene, hand) -> np.ndarray:
@@ -98,7 +114,7 @@ async def still_hand(scene_frame, tracker: HandTracker, scene: CalibratedScene, 
                      log=print, timeout: float = 30.0):
     """The offered hand (the one nearest `near_xy`, usually the gripper, if several are within
     reach), once it has stayed still: (its landmarks, the frame it was seen in)."""
-    end, history, said = time.monotonic() + timeout, [], None
+    end, history, said, missed = time.monotonic() + timeout, [], None, 0
     while time.monotonic() < end:
         frame = await scene_frame()
         hands = offered(scene, await asyncio.to_thread(tracker.detect, frame))
@@ -106,9 +122,12 @@ async def still_hand(scene_frame, tracker: HandTracker, scene: CalibratedScene, 
             said = len(hands)
             log(f"handover: {len(hands)} hand(s) within reach")
         if not hands:
-            history.clear()
+            missed += 1
+            if missed > MAX_MISSED:  # a dropout of a frame or two does not restart the check
+                history.clear()
             await asyncio.sleep(0.1)
             continue
+        missed = 0
         if near_xy is not None:
             hands.sort(key=lambda h: float(np.linalg.norm(_table_xy(scene, h) - near_xy)))
         history = (history + [hands[0]])[-STILL_FRAMES:]
@@ -116,17 +135,17 @@ async def still_hand(scene_frame, tracker: HandTracker, scene: CalibratedScene, 
         if len(history) == STILL_FRAMES and np.ptp(centres, axis=0).max() < STILL_PX:
             return history[-1], frame
         await asyncio.sleep(0.15)
-    raise LookupError("no still, open hand within reach seen by the phone")
+    raise LookupError(no_hand_reason())
 
 
-async def look_at(arm: Arm, target_xy: np.ndarray, log=print) -> bool:
-    """Turn toward the hand and stop short of it, fingers tilted toward it."""
+async def look_at(arm: Arm, target_xy: np.ndarray, back: float, height: float, log=print) -> bool:
+    """Turn toward the hand and stop `back` short of it, fingers tilted toward it."""
     outward = target_xy - PAN_AXIS_XY
     distance = float(np.linalg.norm(outward))
     outward /= distance
-    x, y = PAN_AXIS_XY + outward * max(0.12, distance - LOOK_BACK)
+    x, y = PAN_AXIS_XY + outward * max(0.10, distance - back)
     yaw = (await arm.pose()).yaw  # keep the wrist roll: turning it can shake the part loose
-    for z in (LOOK_Z, LOOK_Z - 0.02):
+    for z in (height, height - 0.03):
         for tilt in LOOK_TILTS:
             moved = await arm.move_to(float(x), float(y), z, yaw, tilt=math.radians(tilt), speed=0.5)
             if moved.ok:
@@ -163,28 +182,46 @@ async def measure_palm(arm: Arm, scene: CalibratedScene, wrist: Calibration, sce
         _save("scene", frame, hand.landmarks)
         guess = _table_xy(scene, hand)
         log(f"handover: phone sees a still hand near ({guess[0] * 1000:.0f}, {guess[1] * 1000:.0f}) mm")
-        if not await look_at(arm, guess, log):
-            raise LookupError("cannot reach a pose to look at the hand")
-        await asyncio.sleep(0.4)  # let the arm settle
-        image = await arm.wrist_frame()
-        wrist_hands = await asyncio.to_thread(tracker.detect, image)
-        _save("wrist", image, wrist_hands[0].landmarks if wrist_hands else None)
-        if not wrist_hands:
-            raise LookupError("the wrist camera does not see the hand")
-        state = await arm.station.arm(arm.name).state()
-        tool = tool_transform(state.tool.position, state.tool.quaternion)
+    wrist_hand = tool = None
+    # The wrist camera: a lower threshold (the held part hides some of the hand), several
+    # frames per pose, and a second pose further back if the first sees nothing.
+    with HandTracker(video=False, max_hands=2, min_confidence=0.3) as wrist_tracker:
+        for back, height in LOOK_POSES:
+            if not await look_at(arm, guess, back, height, log):
+                continue
+            await asyncio.sleep(0.4)  # let the arm settle
+            end = time.monotonic() + WRIST_TRIES_S
+            while time.monotonic() < end and wrist_hand is None:
+                image = await arm.wrist_frame()
+                found = await asyncio.to_thread(wrist_tracker.detect, image)
+                if found:
+                    wrist_hand = found[0]
+                    state = await arm.station.arm(arm.name).state()
+                    tool = tool_transform(state.tool.position, state.tool.quaternion)
+            _save("wrist", image, wrist_hand.landmarks if wrist_hand else None)
+            if wrist_hand is not None:
+                break
+            log(f"handover: wrist camera sees no hand from {back * 100:.0f} cm back; trying further back")
+    if wrist_hand is None:
+        raise LookupError("the wrist camera does not see the hand")
     pairs = []
-    for i, (a, b) in enumerate(zip(hand.landmarks, wrist_hands[0].landmarks)):
+    for i, (a, b) in enumerate(zip(hand.landmarks, wrist_hand.landmarks)):
         point, miss = closest_point(*scene_ray(scene, a), *wrist.ray(tool, b))
         pairs.append((i, point, miss))
     good = [(i, p, m) for i, p, m in pairs if m < PAIR_MISS]
     log(f"handover: {len(good)}/21 landmark pairs agree within {PAIR_MISS * 1000:.0f} mm"
         f" (median miss of all {np.median([m for _, _, m in pairs]) * 1000:.0f} mm)")
-    if len(good) < MIN_PAIRS:
-        raise LookupError(f"the two cameras disagree about the hand (only {len(good)} landmarks agree)")
-    palm = [p for i, p, _ in good if i in PALM_LANDMARKS] or [p for _, p, _ in good]
-    xyz = np.median(palm, axis=0)
-    miss = float(np.median([m for _, _, m in good]))
+    if len(good) >= MIN_PAIRS:
+        palm = [p for i, p, _ in good if i in PALM_LANDMARKS] or [p for _, p, _ in good]
+        xyz = np.median(palm, axis=0)
+        miss = float(np.median([m for _, _, m in good]))
+    else:
+        # Landmarks too unlike between the views (fingers misplaced): the palm centres alone.
+        xyz, miss = closest_point(*scene_ray(scene, _palm_pixels(hand).mean(axis=0)),
+                                  *wrist.ray(tool, _palm_pixels(wrist_hand).mean(axis=0)))
+        log(f"handover: using the palm centres only (rays {miss * 1000:.0f} mm apart)")
+        if miss > MAX_RAY_MISS:
+            raise LookupError(f"the two cameras disagree about the hand ({miss * 1000:.0f} mm)")
     log(f"handover: palm at ({xyz[0] * 1000:.0f}, {xyz[1] * 1000:.0f}, {xyz[2] * 1000:.0f}) mm,"
         f" rays meet within {miss * 1000:.0f} mm")
     if not PALM_Z_RANGE[0] <= xyz[2] <= PALM_Z_RANGE[1]:
@@ -357,3 +394,101 @@ async def release(arm: Arm, gate: HandoverGate) -> str:
     here = await arm.pose()
     await arm.move_to(here.x, here.y, here.z + 0.05, here.yaw, speed=SLOW)
     return "released"
+
+
+# ---- simple handover: first sighting, then Gemini confirms over the palm and drops ----------
+
+SIMPLE_PALM_Z = 0.06  # assumed palm height for the phone's line of sight (a hand held out)
+SIMPLE_DROP_ABOVE = 0.05  # held part's bottom this far above the assumed palm
+MAX_CHECKS = 3
+
+CHECK_PROMPT = """A robot arm holds a small part and should drop it into a person's open palm.
+Image 1 is the WRIST camera, looking down past the two white fingers (and the held part) at
+what is below the gripper. Image 2 is the overhead SCENE camera (the arm's base is the white
+column at the left; 'forward' is away from the base, 'left' is toward the top of the image).
+Is the held part directly above the person's open palm, so that letting go drops it into the
+palm? If not, say how far to move the gripper (forward_mm, left_mm, each within +-60)."""
+
+
+def _jpeg_part(types, image, max_px: int = 768):
+    scale = max_px / max(image.shape[:2])
+    if scale < 1:
+        image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    data = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
+    return types.Part.from_bytes(data=data, mime_type="image/jpeg")
+
+
+async def gemini_over_palm(wrist_image, scene_image) -> dict:
+    """Gemini's look: {"above_palm": bool, "forward_mm": float, "left_mm": float, "why": str}."""
+    import json as _json
+
+    import yaml
+    from dotenv import load_dotenv
+    from google import genai
+    from google.genai import types
+
+    root = Path(__file__).resolve().parents[1]
+    load_dotenv(root / ".env")
+    settings = yaml.safe_load((root / "config/settings.yaml").read_text())
+    schema = {"type": "object", "properties": {
+        "above_palm": {"type": "boolean"}, "forward_mm": {"type": "number"},
+        "left_mm": {"type": "number"}, "why": {"type": "string"}},
+        "required": ["above_palm", "forward_mm", "left_mm", "why"]}
+    response = await genai.Client().aio.models.generate_content(
+        model=settings["model"],
+        contents=[CHECK_PROMPT, _jpeg_part(types, wrist_image),
+                  _jpeg_part(types, cv2.rotate(scene_image, cv2.ROTATE_90_COUNTERCLOCKWISE))],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json", response_json_schema=schema, max_output_tokens=4096,
+            thinking_config=types.ThinkingConfig(thinking_level="low")),
+    )
+    return _json.loads(response.text or "{}")
+
+
+async def simple_handover(arm: Arm, scene: CalibratedScene, scene_frame, grip_height: float, log=print) -> str:
+    """Go to where the phone first sees an offered hand, let Gemini confirm the part is over
+    the palm (correcting up to MAX_CHECKS times), then drop. Returns "released" or why not."""
+    here = await arm.pose()
+    with HandTracker(video=False, max_hands=2) as tracker:
+        end = time.monotonic() + 30.0
+        hand = frame = None
+        while time.monotonic() < end and hand is None:
+            frame = await scene_frame()
+            hands = offered(scene, await asyncio.to_thread(tracker.detect, frame))
+            if hands:
+                hands.sort(key=lambda h: float(np.linalg.norm(_table_xy(scene, h) - [here.x, here.y])))
+                hand = hands[0]
+            else:
+                await asyncio.sleep(0.1)
+    if hand is None:
+        return no_hand_reason()
+    _save("scene", frame, hand.landmarks)
+    x, y = on_plane(*scene_ray(scene, _palm_pixels(hand).mean(axis=0)), SIMPLE_PALM_Z)[:2]
+    z = SIMPLE_PALM_Z + grip_height + SIMPLE_DROP_ABOVE
+    log(f"handover: hand first seen near ({x * 1000:.0f}, {y * 1000:.0f}) mm; going above it at {z * 1000:.0f} mm")
+    for check in range(1, MAX_CHECKS + 1):
+        moved = None
+        for tilt in (None, math.radians(20), math.radians(35)):
+            moved = await arm.move_to(float(x), float(y), z, here.yaw, tilt=tilt, speed=0.5)
+            if moved.ok:
+                break
+        if not moved.ok:
+            return f"cannot reach above the hand ({moved.outcome})"
+        await asyncio.sleep(0.4)
+        wrist_image = await arm.wrist_frame()
+        _save(f"wrist_check{check}", wrist_image, None)
+        began = time.monotonic()
+        try:
+            verdict = await gemini_over_palm(wrist_image, await scene_frame())
+        except Exception as error:
+            return f"could not ask Gemini: {type(error).__name__}: {error}"
+        log(f"handover: Gemini check {check} ({time.monotonic() - began:.1f} s): {verdict}")
+        if verdict.get("above_palm"):
+            opening = (await arm.pose()).opening or 0.0
+            await arm.open(min(1.0, opening + 0.3))
+            await asyncio.sleep(0.6)
+            await arm.move_to(float(x), float(y), z + 0.04, here.yaw, speed=SLOW)
+            return "released"
+        x += float(np.clip(verdict.get("forward_mm", 0), -60, 60)) / 1000
+        y += float(np.clip(verdict.get("left_mm", 0), -60, 60)) / 1000
+    return f"Gemini did not confirm the part was over the palm after {MAX_CHECKS} checks"

@@ -75,6 +75,7 @@ class MockBenchMate:
         self.held: MockItem | None = None
         self.held_label: str | None = None
         self.stopped = False
+        self.last_view: np.ndarray | None = None  # latest look_around() wrist image
 
     @classmethod
     @asynccontextmanager
@@ -176,6 +177,15 @@ class MockBenchMate:
     async def survey(self) -> SkillResult:
         await self._work("survey")
         return self._result(True, "looking over the table")
+
+    async def jog(self, forward_mm: float = 0, left_mm: float = 0, up_mm: float = 0, turn_deg: float = 0) -> SkillResult:
+        await self._work(f"jog {forward_mm} {left_mm} {up_mm} {turn_deg}")
+        return self._result(True, "jogged; tool at (190, 0, 75) mm")
+
+    async def look_around(self) -> SkillResult:
+        await self._work("look around")
+        self.last_view = np.full((HEIGHT, WIDTH * 3, 3), 60, np.uint8)
+        return self._result(True, "looked around the work area from 3 poses; the wrist view is attached")
 
     async def stop(self) -> SkillResult:
         self.stopped = True

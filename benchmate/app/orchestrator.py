@@ -50,7 +50,8 @@ from skills.results import CODES
 
 ACTIVE = (Phase.SORTING, Phase.ASSISTING)
 VERBS = {"pick_part": "pick up", "place_in_bin": "put away", "deliver_to_hand": "hand over",
-         "park_arm": "park", "hold_board": "hold the board", "set_down": "set down the board"}
+         "park_arm": "park", "hold_board": "hold the board", "set_down": "set down the board",
+         "jog_arm": "move the arm", "look_around": "look around"}
 PUSHABLE = ("DELIVER_PART", "HOLD_BOARD", "CUSTOM")
 MAX_NO_PROGRESS_TURNS = 4
 MAX_INTERRUPTED_STREAK = 3  # interrupted results in a row before one counts as a failed attempt
@@ -918,7 +919,16 @@ class Orchestrator:
             question=self.question,
             notes=notes,
             scene_jpeg=await self._scene_jpeg() if self.planner.needs_image else None,
+            wrist_view_jpeg=self._take_wrist_view(),
         )
+
+    def _take_wrist_view(self) -> bytes | None:
+        """The look_around image, once: it goes into the next planner turn only."""
+        view = getattr(self.bench, "last_view", None)
+        if view is None or not self.planner.needs_image:
+            return None
+        self.bench.last_view = None
+        return encode_scene(view, self.image_max_px, self.image_quality)
 
     async def _survey(self) -> tuple[bytes | None, bytes | None]:
         """Rise to the high look pose (out of the phone's view), then the scene image and the

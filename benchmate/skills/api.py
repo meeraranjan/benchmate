@@ -19,6 +19,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from skills.arm import DEFAULT_SPEED, Arm
@@ -38,6 +39,8 @@ ROOT = Path(__file__).resolve().parents[1]
 JAW_SPARE, JAW_GAP_MIN, JAW_GAP_MAX = 12, 20, 65  # mm
 GRIP_BELOW_TOP, GRIP_MIN_Z = 0.004, 0.012  # metres
 HELD_OPENING = (0.03, 0.35)  # jaw opening after closing on a part
+JOG_MAX_MM, JOG_MAX_DEG, JOG_MIN_Z = 80.0, 45.0, 0.03  # per jog call
+LOOK_AROUND_Y = (0.12, 0.0, -0.12)  # metres: left, centre, right of the work area
 
 
 def _part(pick: PickResult, scene: SceneMap) -> dict | None:
@@ -61,6 +64,7 @@ class BenchMate:
         self.log = log
         self.held: PickResult | None = None  # the current grasp, while holding
         self.held_label: str | None = None
+        self.last_view: np.ndarray | None = None  # latest look_around() wrist image
 
     @classmethod
     @asynccontextmanager
@@ -175,6 +179,17 @@ class BenchMate:
         from skills import handover
 
         given = self.held_label
+        if os.environ.get("BM_HANDOVER", "simple") == "simple":
+            # First sighting of the hand by the phone, then Gemini confirms over the palm and
+            # it drops. (BM_HANDOVER=measured: the 3D-palm path below.)
+            status = await handover.simple_handover(
+                self.arm, self.scene, self.scene_frame, self.held.grip_height, self.log)
+            if status == "released":
+                self.held = self.held_label = None
+            await self.arm.home()  # away from the hand before the bubble gate comes back on
+            if status != "released":
+                return self._result(False, f"holding the part; hand: {status}")
+            return self._result(True, f"put {given} into the person's hand")
         try:
             palm = await handover.measure_palm(self.arm, self.scene, self.calibration, self.scene_frame, self.log)
         except LookupError as error:
@@ -197,6 +212,39 @@ class BenchMate:
         self.held = self.held_label = None
         await self.arm.home()
         return self._result(True, f"put {given} into the person's hand")
+
+    async def jog(self, forward_mm: float = 0, left_mm: float = 0, up_mm: float = 0, turn_deg: float = 0) -> SkillResult:
+        """A free relative move of the tool, for looking or lining up: at most JOG_MAX_MM per
+        axis and JOG_MAX_DEG of jaw turn, never below JOG_MIN_Z (the table guard still applies)."""
+        clip = lambda v, m: max(-m, min(m, float(v)))
+        here = await self.arm.pose()
+        x = here.x + clip(forward_mm, JOG_MAX_MM) / 1000
+        y = here.y + clip(left_mm, JOG_MAX_MM) / 1000
+        z = max(JOG_MIN_Z, here.z + clip(up_mm, JOG_MAX_MM) / 1000)
+        yaw = here.yaw + math.radians(clip(turn_deg, JOG_MAX_DEG))
+        moved = await self.arm.move_to(x, y, z, yaw)
+        now = await self.arm.pose()
+        where = f"tool at ({now.x * 1000:.0f}, {now.y * 1000:.0f}, {now.z * 1000:.0f}) mm"
+        return self._result(moved.ok, f"jogged; {where}" if moved.ok else f"jog {moved.outcome}; {where}")
+
+    async def look_around(self) -> SkillResult:
+        """Sweep the work area with the wrist camera from the high look pose (left, centre,
+        right) and keep one stitched image (`last_view`) for the planner's next turn."""
+        views = []
+        await self.arm.lift(SURVEY_Z)
+        for y in LOOK_AROUND_Y:
+            moved = await self.arm.move_to(SURVEY_X, y, SURVEY_Z, math.pi / 2, tilt=SURVEY_TILT)
+            if not moved.ok:
+                continue
+            await asyncio.sleep(0.3)
+            image = await self.arm.wrist_frame()
+            scale = 360 / image.shape[0]
+            views.append(cv2.resize(image, None, fx=scale, fy=scale))
+        if not views:
+            return self._result(False, "look_around: no look pose reachable")
+        # Left of the robot first, so the strip reads left-to-right as seen from the base.
+        self.last_view = np.hstack(views)
+        return self._result(True, f"looked around the work area from {len(views)} poses; the wrist view is attached")
 
     async def survey(self) -> SkillResult:
         """Rise to the high look pose over the work area (clears the phone's view, and the

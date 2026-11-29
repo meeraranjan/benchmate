@@ -77,6 +77,30 @@ DECLARATIONS = [
         "parameters": {"type": "object", "properties": {}},
     },
     {
+        "name": "jog_arm",
+        "description": (
+            "Move the gripper freely by a small relative amount, to look somewhere or line up: "
+            "forward = away from the arm base, left, up, in mm (each at most 80), and turn the jaws "
+            "in degrees (at most 45). Never goes below 30 mm above the table."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "forward_mm": {"type": "number"}, "left_mm": {"type": "number"},
+                "up_mm": {"type": "number"}, "turn_deg": {"type": "number"},
+            },
+        },
+    },
+    {
+        "name": "look_around",
+        "description": (
+            "Sweep the whole work area with the wrist camera from above (left, centre, right). "
+            "The stitched wrist view is shown to you on your next turn, next to the overhead "
+            "camera: use it when a part or a bin is hidden or unclear in the overhead view."
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
         "name": "get_state",
         "description": "What the gripper holds, the tool position, and the available bins.",
         "parameters": {"type": "object", "properties": {}},
@@ -97,6 +121,10 @@ async def call(bench, name: str, args: dict) -> dict:
             result = await bench.stop()
         case "park_arm":
             result = await bench.home()
+        case "jog_arm":
+            result = await bench.jog(**{k: float(args.get(k, 0)) for k in ("forward_mm", "left_mm", "up_mm", "turn_deg")})
+        case "look_around":
+            result = await bench.look_around()
         case "get_state":
             return await bench.state()
         case _:

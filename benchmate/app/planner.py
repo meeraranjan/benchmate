@@ -35,7 +35,7 @@ from skills.tools import DECLARATIONS
 
 # ---- tools --------------------------------------------------------------------------------
 
-MOTION_TOOLS = {"pick_part", "place_in_bin", "deliver_to_hand", "park_arm", "hold_board"}
+MOTION_TOOLS = {"pick_part", "place_in_bin", "deliver_to_hand", "park_arm", "hold_board", "jog_arm", "look_around"}
 # Not given to the model: stopping is code-only (§5.13); the state block already has
 # everything get_state would return (a turn spent on it is a wasted call); and handing a held
 # part over is a code step (the model picks the part, §5.9), so the model never starts a long
@@ -155,6 +155,7 @@ class PlannerContext:
     question: dict | None
     notes: list[str] = field(default_factory=list)
     scene_jpeg: bytes | None = None
+    wrist_view_jpeg: bytes | None = None  # from look_around(), shown on the next turn only
 
 
 class PlannerError(RuntimeError):
@@ -596,6 +597,12 @@ class Planner:
                 self.bus.publish(EventType.CHAT, "planner", {"role": "robot", "text": "Planner budget reached; I'll keep going on simple rules.", "source": None})
             return enforce_turn_rules(rules_turn(ctx))
         parts = [self.types.Part.from_text(text=state_text(ctx))] + self._image(ctx.scene_jpeg)
+        if ctx.wrist_view_jpeg:
+            parts.append(self.types.Part.from_text(text=(
+                "The next image is the wrist camera's look_around sweep of the work area, seen from "
+                "above (left, centre, right panels). Use it to find parts and bins; targets for "
+                "pick_part are still given on the overhead image above.")))
+            parts += self._image(ctx.wrist_view_jpeg)
         parts.append(self.types.Part.from_text(text=TURN_INSTRUCTION))
         response = await self._generate("turn", parts, self.turn_config)
         return enforce_turn_rules(parse_function_calls(response))

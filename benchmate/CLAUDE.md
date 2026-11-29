@@ -1,6 +1,7 @@
 # BenchMate: notes for coding agents
 
-Read README.md first. Rules:
+Read ../AGENTS.md first: it is the team's source of truth (work streams, file ownership,
+shared contracts in app/contracts.py, timeline). Then README.md for the robot skills. Rules:
 
 - All arm motion and camera access goes through the RUA station: `skills/arm.py` (and the
   RUA SDK it wraps). Never open serial ports or drive servos directly.

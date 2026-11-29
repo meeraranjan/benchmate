@@ -1,0 +1,982 @@
+# AGENTS.md: BenchMate (Hebbian RUA Hackathon, Sun 29 Nov 2026)
+
+This file is the single source of truth for every teammate and every coding agent. The
+shared contracts (§5) live here. If code and this file disagree on a contract, this file
+wins: fix the code, or change both in one commit after telling the whole team.
+
+The project plan is `benchmate/Hebbian Hackathon Nov 29 2026.pdf`. Robot-skill details are in
+`benchmate/README.md`. RUA docs are in `rua/docs/`.
+
+---
+
+## 0. Before you start a task (humans and agents)
+
+1. Find your work stream in §7. **Only edit the files your stream owns** (§3).
+2. Import shared types from `benchmate/app/contracts.py` (§5.4). Never redefine them locally.
+3. Build against `MockBenchMate` first (no robot needed), then the simulator. Use the real arm
+   only in your slot (§8).
+4. From `benchmate/`, run `uv run pytest tests/test_*.py` before every push.
+5. Move the arm **only** through `skills/api.py` (`BenchMate`). Never open serial ports and
+   never call RUA motion directly from `app/`.
+
+---
+
+## 1. What we are building
+
+**BenchMate** turns an SO-101 arm into an interruptible workbench partner, powered by Hebbian
+RUA and Gemini 4 Carbon:
+
+- It **agrees a work split** with the person (turn 0).
+- It **sorts** mixed parts (motors, wheels, a screwdriver) into bins in the background.
+- It **stops the moment a hand enters its work area**, then updates its inventory when the hand
+  leaves, because the person may have taken a part.
+- It handles **interruptions**. For "pass me a yellow motor" it pauses sorting, puts a motor in
+  the person's hand, and returns to the exact item it was sorting.
+- P2: "hold my board at 45°" as a third hand.
+
+It runs **two memory streams**:
+
+- **Stream A, the episodic task and interrupt stack** (`task_stack.py`): what we are doing and
+  what is paused underneath.
+- **Stream B, the spatial inventory and safety state** (`world_state.py`, `safety.py`): where
+  every part is and whether motion is allowed.
+
+**Judging:** innovation (working around constraints), reliability (does it work), x factor,
+and style (did the room gasp).
+
+**Hard deadlines today**
+
+| Time | What |
+|---|---|
+| 10:00 | Rules briefing. Ask if hardware setup or prepared code before 10:30 is allowed. |
+| 10:30 | Hacking begins. |
+| **17:00** | **Submission hard stop:** one-liner, one paragraph, a **public** YouTube video of up to 1 minute, and a GitHub link. The plan PDF puts video capture at 17:15–18:00. That is **after** the deadline; ignore it. |
+| 18:00 | Live finals: 3-minute pitch and 2-minute Q&A. |
+
+---
+
+## 2. Ground rules for all code
+
+- **Motion goes only through `BenchMate`.** All arm motion and camera access goes through the
+  RUA station, via `skills/` (from `benchmate/CLAUDE.md`).
+  - **Superseded:** the PDF says "all motion through `GeminiRobotTools`". We don't do that.
+  - Gemini calls our **skill tools** (`skills/tools.py`), and those use RUA underneath. Never
+    give Gemini raw RUA `action_sequence` tools.
+- **One process, asyncio.** `app/main.py` starts everything in one event loop.
+  - CPU work (MediaPipe, OpenCV, JPEG encoding) runs in `await asyncio.to_thread(...)`.
+  - Never block the loop: the safety gate must react within 300 ms.
+- **Only one skill call runs at a time.** The orchestrator holds `bench_lock`. The exceptions
+  can be called any time from anywhere:
+  - `bench.stop()`
+  - `bench.hold_motion()` and `bench.release_motion()`
+  - `bench.scene_frame()`
+- **Never cancel a running skill's asyncio task.** To pause, hold the motion gate (§5.3). This
+  keeps `bench.holding` correct.
+- **Units:** mm and degrees in `app/`. `skills/` converts to metres and radians at the RUA
+  boundary. Frame: +x forward from the arm base, +y left, +z up, table at z = 0.
+- **Logging:** publish `EventType.LOG` on the bus. Pass `log=` into `BenchMate.connect` so skill
+  logs reach the bus too.
+- **Secrets:** keys go in `benchmate/.env` (git-ignored). Never commit `.env`.
+- **Schema changes:** a new event type, item status or frame kind goes into
+  `app/contracts.py` **and** this file in the same commit. Announce it in the team chat.
+
+---
+
+## 3. Repo map and ownership
+
+Paths are relative to the workspace root. Code lives in `benchmate/`; run commands from there.
+
+| Path | Status | Owner |
+|---|---|---|
+| `rua/` | RUA submodule, pinned to v0.1.8 | do not edit |
+| `benchmate/skills/*` | **done and sim-tested**: pick, place, deliver, stop, state, tool schemas | W1 |
+| `benchmate/skills/arm.py`, `skills/api.py` | add the motion gate (§5.3), `revision()`, `hold_board` (P2) | W1 |
+| `benchmate/stubs/mock_robot.py` | done; W1 keeps it in step with `api.py` | W1 |
+| `benchmate/scripts/`, `benchmate/sim/`, `benchmate/config/scene_map.json`, `wrist_camera.json` | calibration and sim | W1 |
+| `benchmate/app/contracts.py`, `tests/test_contracts.py` | **in repo**, identical to §5.4, tested | changes need the whole team |
+| `benchmate/app/main.py` | new: wires everything, CLI `--mode mock\|sim\|real` | W3 |
+| `benchmate/app/orchestrator.py` | new: phases, message routing, the main loop, `get_state()` | W3 |
+| `benchmate/app/planner.py` | new: Gemini 4 Carbon turns, app tools, `detect_items()` | W3 |
+| `benchmate/app/task_stack.py` | new: Stream A | W3 |
+| `benchmate/app/world_state.py` | new: Stream B inventory and reconcile | W2 |
+| `benchmate/app/safety.py` | new: frame source, MediaPipe hand gate, zone geometry, annotated frame | W2 |
+| `benchmate/config/zones.json` | new: zone polygons in table mm | W2 |
+| `benchmate/config/settings.yaml` | new: runtime settings (§5.14) | W3 creates, all may add keys |
+| `benchmate/app/hud.py` | new: FastAPI server and `Bridge` | W4 |
+| `benchmate/static/index.html` | new: dashboard (Tailwind CDN plus vanilla JS, no build step) | W4 |
+| `benchmate/data/` | runtime output (`task_stack.json`, `world_state.json`, `runs.jsonl`, `safety/*.jpg`); git-ignored | written by app |
+| `benchmate/tests/test_<module>.py` | fast tests per module, no sim | the module owner |
+| `benchmate/pyproject.toml` | add dependencies (§6): **W3 only**, in the first commit | W3 |
+
+Branches: `w1-robot`, `w2-perception`, `w3-orchestrator`, `w4-hud`. Merge to `main` at each
+checkpoint (§8). Keep PRs small, and merge your own once tests pass.
+
+---
+
+## 4. Architecture
+
+```
+                         ┌───────────────────────── one Python process (app/main.py) ─────────────────────────┐
+ Browser (static/        │                                                                                     │
+ index.html) ──HTTP──►   │  hud.py (FastAPI) ──Bridge──► orchestrator.py ──► planner.py ──► Gemini 4 Carbon    │
+   /command /resume      │     ▲  SSE /stream               │   ▲   │            (1 request per turn: state      │
+   /estop /reset         │     │  MJPEG /video              │   │   │             summary + 1 scene JPEG)        │
+   ◄─ /stream /video     │     │                            │   │   └──► task_stack.py   (Stream A)             │
+                         │     │                            │   └──────  world_state.py  (Stream B, inventory)  │
+                         │  EventBus (contracts.py) ◄───────┴──── all modules publish events                    │
+                         │     ▲                            │ skill calls (one at a time, bench_lock)            │
+                         │     │                            ▼                                                    │
+                         │  safety.py ──hold_motion()/release_motion()──► skills/api.py BenchMate ──► RUA station │
+                         │   (12 fps hand gate,                                         (lease, motion checks,    │
+                         │    never calls Gemini)  ◄── scene_frame() ───────────────────  cameras over HTTP)      │
+                         └─────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Cameras.** The RUA station owns both cameras. Any code can fetch the latest JPEG with
+  `bench.scene_frame()`, which calls `station.camera_jpeg(...)` over HTTP. The safety loop and
+  the planner share the overhead camera this way, so there is no USB-camera contention.
+  - Real cameras: overhead `phone_overhead` (phone via LiveKit, `scripts/phone.sh`), wrist
+    `wrist`.
+  - Sim cameras: `sim_overhead` and `sim_wrist`.
+- **Safety path** (never waits for Gemini): a hand enters the zone → `safety.py` calls
+  `bench.hold_motion("hand")` → the arm brakes and the next motion primitive blocks →
+  a `SAFETY trip` event is published → the HUD turns amber. After `clear_seconds` with no hand:
+  `release_motion()`, a `SAFETY clear` event, and `world.needs_reconcile = True`.
+- **Request path:** `/command` text → `classify_message()` → STOP/CONTROL handled in code within
+  0.5 s; ANSWER/REQUEST go to the planner inbox. The current skill finishes, then the next
+  planner turn sees the message and may `push_task(...)`.
+- **Stateless planner turns.** Each Gemini call is rebuilt from current state: the stack,
+  inventory, recent results, inbox and one scene image. We don't keep a long chat history. The
+  stack and inventory **are** the memory, which is why interruptions don't lose context.
+
+---
+
+## 5. Shared contracts
+
+### 5.1 Units, frames, identifiers
+
+- **Units:** mm and degrees in `app/`. Times are `time.time()` seconds; durations are integer ms.
+- **Scene-image coordinates** for Gemini: `box_2d = [ymin, xmin, ymax, xmax]` and
+  `point = [y, x]`, both on a **0–1000** scale of the scene image. Skills accept these directly.
+- **Item ids:** `<kind>_<NN>` (`motor_01`, `wheel_02`, `tool_01`). WorldState assigns them, and
+  an id is never reused within a session. Pass the id as `label=` to `pick`/`deliver`; it comes
+  back as `holding`.
+- **Kinds and bins:** `motor → motors`, `wheel → wheels`, `tool → tools` (`KIND_TO_BIN`). The
+  real bins **must** be mapped with exactly these names (`scripts/map_scene.py bins`).
+
+### 5.2 Robot interface (exists, `skills/api.py`; the mock is identical)
+
+| Method | Returns | Notes |
+|---|---|---|
+| `await bench.pick(target, label=)` | `SkillResult` | empty gripper only |
+| `await bench.place(bin)` | `SkillResult` | parks after placing |
+| `await bench.deliver(target=None, hand=None, label=)` | `SkillResult` | the hand is found by skin colour in the scene frame; on doubt, **keeps holding** (`no_hand`) |
+| `await bench.home()` | `SkillResult` | park above the table |
+| `await bench.stop()` | `SkillResult` | brakes now; no lease needed; safe from anywhere |
+| `await bench.state()` | `{"tool_mm", "gripper_opening", "holding", "bins"}` | |
+| `await bench.scene_frame()` / `wrist_frame()` | BGR `np.ndarray` | |
+| `skills.tools.DECLARATIONS`, `await call(bench, name, args)` | tool schemas, and a dispatcher returning `SkillResult.to_agent()` | for Gemini |
+
+**Target** forms: `{"box_2d": [...]}`, `{"point": [y, x]}`, `{"pixel": [u, v]}` or `{"table_mm": [x, y]}`.
+
+**SkillResult** fields: `success`, `code`, `detail`, `holding`, `part` (`position_mm`, `width_mm`,
+`length_mm`, `in_bin`) and `extra`. The mock puts `extra["item"]` = mock id.
+
+**Codes:** `ok`, `not_found`*, `grasp_failed`*, `no_hand`*, `unreachable`, `blocked`, `not_delivered`,
+`not_holding`, `already_holding`, `unknown_bin`, `bad_target`, `error` (* = retry helps).
+
+**Timing:** a pick takes about 15–30 s in sim. Plan the demo around 4–5 parts.
+
+### 5.3 Motion gate (**W1 adds this; everyone relies on it**)
+
+The new methods go on `BenchMate`, **and identically on `MockBenchMate`**:
+
+```python
+async def hold_motion(self, reason: str) -> SkillResult   # clear the gate, then await self.stop()
+def release_motion(self) -> None                           # set the gate
+@property
+def motion_held(self) -> bool
+async def revision(self) -> int                            # RUA arm revision (mock: a counter), for the HUD
+```
+
+How it works:
+
+- `Arm.motion_gate: asyncio.Event`, set at start.
+- **Every** motion-sending primitive in `skills/arm.py` (`move_to`, `move_delta`, `rotate_delta`,
+  `move_along_tool`, `lift`, `unstick`, `gripper`/`open`/`close`, `home`, `rest`) first does
+  `await self.motion_gate.wait()`.
+- In the mock, `_work()` awaits the gate.
+
+Behaviour:
+
+- The primitive that was braked returns its non-ok `Outcome` as today.
+- The skill then either blocks at its next primitive until release, or finishes with a normal
+  failure code.
+- Nothing raises, and the task is never cancelled.
+
+**Known effect:** a stop during a pick's descend can look like "contact", so the pick may
+continue and then report `grasp_failed`. The orchestrator handles this, because it marks results
+that overlapped a hold as `interrupted` (§5.8).
+
+### 5.4 `benchmate/app/contracts.py` (already in the repo; identical copy, tested)
+
+```python
+"""Shared contracts for BenchMate's app layer. Every module imports from here.
+
+Copied verbatim from AGENTS.md section 5. Change it only with the whole team's agreement,
+then update AGENTS.md in the same commit.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import re
+import time
+from collections import deque
+from collections.abc import AsyncIterator
+from dataclasses import asdict, dataclass, field
+from enum import StrEnum
+from typing import Any, Literal
+
+
+# ---- phases ---------------------------------------------------------------------------
+
+
+class Phase(StrEnum):
+    IDLE = "IDLE"  # no session yet, or after /reset
+    NEGOTIATING = "NEGOTIATING"  # turn 0: inventory + split contract, waiting for "Agree & Start"
+    SORTING = "SORTING"  # working the SORT_KIT frame
+    ASSISTING = "ASSISTING"  # working an interrupt frame (deliver, hold board, ...)
+    AWAITING_USER = "AWAITING_USER"  # a question is open; the arm is parked or holding still
+    PAUSED = "PAUSED"  # the user said stop; motion held until "continue"
+    ESTOPPED = "ESTOPPED"  # emergency stop; only /resume or /reset leaves it
+    DONE = "DONE"  # everything sorted, stack empty
+
+
+# ---- inventory (memory stream B) ------------------------------------------------------
+
+ItemKind = Literal["motor", "wheel", "tool"]
+KIND_TO_BIN: dict[str, str] = {"motor": "motors", "wheel": "wheels", "tool": "tools"}
+
+# status is one of: "unsorted", "sorted:<bin>", "held_by_gripper", "handed_to_human",
+# "taken_by_human", "missing"
+STATIC_STATUSES = {"unsorted", "held_by_gripper", "handed_to_human", "taken_by_human", "missing"}
+
+
+def is_valid_status(status: str) -> bool:
+    return status in STATIC_STATUSES or (status.startswith("sorted:") and len(status) > 7)
+
+
+@dataclass
+class InventoryItem:
+    id: str  # "<kind>_<NN>", e.g. "motor_01"; never reused within a session
+    kind: str  # an ItemKind
+    status: str = "unsorted"
+    box_2d: list[int] | None = None  # last Gemini box on the scene image, 0-1000 [ymin, xmin, ymax, xmax]
+    table_mm: list[int] | None = None  # last measured centre [x, y] in the robot frame
+    updated_ts: float = field(default_factory=time.time)
+    note: str = ""  # short human-readable reason for the last change
+
+    def __post_init__(self) -> None:
+        if not is_valid_status(self.status):
+            raise ValueError(f"bad item status {self.status!r}")
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ---- task stack (memory stream A) -----------------------------------------------------
+
+FrameKind = Literal["SORT_KIT", "DELIVER_PART", "HOLD_BOARD", "CLARIFY", "CUSTOM"]
+FrameStatus = Literal["pending", "active", "paused", "waiting_user", "done", "failed", "cancelled"]
+_frame_ids = itertools.count(1)
+
+
+@dataclass
+class TaskFrame:
+    kind: str  # a FrameKind
+    args: dict = field(default_factory=dict)  # e.g. {"kind": "motor"} or {"tilt_deg": 45}
+    source_text: str = ""  # the user words that created it ("" for SORT_KIT)
+    status: str = "pending"  # a FrameStatus
+    cursor: dict = field(default_factory=dict)  # SORT_KIT: {"done": 3, "total": 5, "current": "wheel_02"}
+    attempts: int = 0  # failed attempts on the current step (retry once, then ask)
+    id: str = field(default_factory=lambda: f"f{next(_frame_ids)}")
+    created_ts: float = field(default_factory=time.time)
+
+    def label(self) -> str:
+        """What the HUD shows, e.g. 'SORT_KIT (3/5)' or 'DELIVER_PART(motor)'."""
+        if self.kind == "SORT_KIT" and self.cursor:
+            return f"SORT_KIT ({self.cursor.get('done', 0)}/{self.cursor.get('total', 0)})"
+        inner = ",".join(f"{v}" for v in self.args.values())
+        return f"{self.kind}({inner})" if inner else self.kind
+
+    def to_dict(self) -> dict:
+        return {**asdict(self), "label": self.label()}
+
+
+# ---- user messages --------------------------------------------------------------------
+
+
+class MessageKind(StrEnum):
+    STOP = "stop"  # code only, < 0.5 s
+    CONTROL = "control"  # code only, < 0.5 s
+    ANSWER = "answer"  # Gemini, with the open question and its choices
+    REQUEST = "request"  # Gemini inbox
+
+
+STOP_WORDS = ("stop", "wait", "hold on", "freeze", "pause", "halt")
+CONTROL_WORDS = {
+    "continue": ("continue", "go on", "go ahead", "resume", "carry on", "keep going"),
+    "done": ("done", "finished", "all done", "that's it", "thats it", "release", "let go"),
+    "cancel": ("never mind", "nevermind", "cancel that", "cancel", "forget it", "skip it"),
+    "agree": ("agree", "agreed", "agreed start", "agree and start", "let's go", "lets go", "yes start"),
+}
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z' ]+", " ", text.lower()).strip()
+
+
+def classify_message(text: str, *, question_open: bool) -> tuple[MessageKind, str | None]:
+    """Route a user message. Returns (kind, control_verb). control_verb is set for CONTROL.
+
+    Short commands only: a stop/control word must be the whole message or start it
+    ("stop!", "wait a sec", "done, thanks"). Longer sentences go to Gemini.
+    """
+    words = _norm(text)
+    if not words:
+        return MessageKind.REQUEST, None
+    for phrase in STOP_WORDS:
+        if words == phrase or (words.startswith(phrase + " ") and len(words.split()) <= 4):
+            return MessageKind.STOP, None
+    for verb, phrases in CONTROL_WORDS.items():
+        for phrase in phrases:
+            if words == phrase or (words.startswith(phrase + " ") and len(words.split()) <= 4):
+                return MessageKind.CONTROL, verb
+    if question_open:
+        return MessageKind.ANSWER, None
+    return MessageKind.REQUEST, None
+
+
+# ---- events ---------------------------------------------------------------------------
+
+
+class EventType(StrEnum):
+    SNAPSHOT = "snapshot"  # payload: full get_state() dict (sent first on every /stream connection)
+    PHASE = "phase"  # {"from": str, "to": str, "reason": str}
+    CHAT = "chat"  # {"role": "user"|"robot", "text": str, "source": "text"|"voice"|"button"|None}
+    QUESTION = "question"  # {"id": str, "text": str, "choices": [str]} ; {"id": ..., "resolved": true}
+    TASK = "task"  # {"op": "push"|"pop"|"update"|"done"|"failed"|"cancelled", "frame": TaskFrame.to_dict()}
+    SKILL = "skill"  # {"phase": "start"|"result", "tool": str, "args": dict, "result": dict|None, "ms": int|None}
+    INVENTORY = "inventory"  # {"item": InventoryItem.to_dict(), "from": str|None, "reason": str}
+    SAFETY = "safety"  # {"state": "trip"|"clear"|"estop"|"estop_cleared", "reason": str, "snapshot_jpeg": str|None}
+    CONTRACT = "contract"  # {"agreed": bool, "robot_scope": str, "human_scope": str, "hooks": [str]}
+    METRIC = "metric"  # {"name": str, "value": float}
+    LOG = "log"  # {"level": "info"|"warn"|"error", "text": str}  -- debug panel only
+
+
+EventSource = Literal["orchestrator", "planner", "safety", "world", "hud", "skills"]
+_event_ids = itertools.count(1)
+
+
+@dataclass(frozen=True)
+class Event:
+    type: EventType
+    source: str  # an EventSource
+    payload: dict[str, Any]
+    id: int = field(default_factory=lambda: next(_event_ids))
+    ts: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "ts": self.ts, "type": str(self.type), "source": self.source, "payload": self.payload}
+
+
+class EventBus:
+    """In-process fan-out. publish() never blocks; slow subscribers drop their oldest events."""
+
+    def __init__(self, history: int = 500, queue_size: int = 1000) -> None:
+        self.history: deque[Event] = deque(maxlen=history)
+        self._queues: set[asyncio.Queue[Event]] = set()
+        self._queue_size = queue_size
+
+    def publish(self, type: EventType, source: str, payload: dict[str, Any]) -> Event:
+        event = Event(EventType(type), source, payload)
+        self.history.append(event)
+        for queue in list(self._queues):
+            if queue.full():
+                queue.get_nowait()
+            queue.put_nowait(event)
+        return event
+
+    async def subscribe(self) -> AsyncIterator[Event]:
+        queue: asyncio.Queue[Event] = asyncio.Queue(self._queue_size)
+        self._queues.add(queue)
+        try:
+            while True:
+                yield await queue.get()
+        finally:
+            self._queues.discard(queue)
+
+    def recent(self, n: int = 50, types: set[EventType] | None = None) -> list[Event]:
+        events = [e for e in self.history if types is None or e.type in types]
+        return events[-n:]
+
+
+# ---- safety ---------------------------------------------------------------------------
+
+
+@dataclass
+class SafetyState:
+    hand_in_zone: bool = False  # the gate is tripped by a hand right now
+    estop: bool = False
+    user_paused: bool = False  # the user said stop
+    handover_allowed: bool = False  # orchestrator set: hands are allowed in the handoff zone
+    trips: int = 0  # total hand trips this session
+
+    @property
+    def motion_allowed(self) -> bool:
+        return not (self.hand_in_zone or self.estop or self.user_paused)
+
+    def to_dict(self) -> dict:
+        return {**asdict(self), "motion_allowed": self.motion_allowed}
+```
+
+### 5.5 Inventory status transitions (Stream B)
+
+Only `WorldState` mutates items. Every change publishes `EventType.INVENTORY`.
+
+| From → To | Trigger | Called by |
+|---|---|---|
+| (new) → `unsorted` | turn-0 `detect_items()`, or a new detection during reconcile | W2 `world.init_from_detections` / `world.reconcile` |
+| `unsorted` or `sorted:<bin>` → `held_by_gripper` | `pick`/`deliver` result with `holding == id` | W3 orchestrator → `world.apply_skill_result(tool, args, result)` |
+| `held_by_gripper` → `sorted:<bin>` | `place` success (`part.in_bin`) | same |
+| `held_by_gripper` → `handed_to_human` | `deliver` success | same |
+| `held_by_gripper` → `unsorted` | the result says holding nothing after a pick/deliver failure | same |
+| `unsorted` → `taken_by_human` | reconcile: the item is gone **and** a hand trip happened since the last check | W2 `world.reconcile` |
+| `unsorted` → `missing` | reconcile: the item is gone with no hand trip | W2 `world.reconcile` |
+| any → any | Gemini `update_item` correction (logged with reason) | W3 planner → `world.set_status` |
+
+**Matching in reconcile:** match each detection to an existing item of the same `kind` by
+nearest box centre, within 80 on the 0–1000 scale. Items in `sorted:*`, `handed_to_human` or
+`held_by_gripper` are never marked missing.
+
+### 5.6 Events (`EventBus`): who publishes, and where they show
+
+| Type | Publisher | HUD panel |
+|---|---|---|
+| `snapshot` | hud, on each `/stream` connect | rebuild everything |
+| `phase` | orchestrator | top-bar phase badge |
+| `chat` | hud (user), orchestrator/planner (robot `say`) | chat and event stream |
+| `question` | orchestrator | chat, with choice buttons |
+| `task` | task_stack | Stream A stack column |
+| `skill` | orchestrator | event stream: "agreed events" = skill start/result and task push/pop |
+| `inventory` | world_state | Stream B table |
+| `safety` | safety (trip/clear), orchestrator (estop) | top-bar gate badge, plus a hazard thumbnail from `snapshot_jpeg` |
+| `contract` | orchestrator | the split contract card, with Agree & Start when `agreed` is false |
+| `metric` | orchestrator | metrics strip |
+| `log` | anyone | debug log panel only |
+
+`snapshot_jpeg` is a path served by the HUD at `/data/safety/<file>.jpg`.
+
+### 5.7 Message routing (`classify_message`)
+
+| Kind | Examples | Handler | Action | Target time |
+|---|---|---|---|---|
+| STOP | "stop", "wait", "hold on", "freeze"; the **STOP** button | orchestrator, code only | `bench.hold_motion("user")`, `safety.user_paused = True`, phase → `PAUSED`. The top frame stays; the skill blocks at its next primitive. | < 0.5 s |
+| CONTROL `continue` | "continue", "go on", **Resume** | code | if `PAUSED`: release motion, restore the previous phase. If `ESTOPPED`: same, plus `estop = False`. | < 0.5 s |
+| CONTROL `done` | "done", "finished", **Resume** while a HOLD_BOARD is waiting | code | complete the waiting top frame; if none, say "Nothing to finish." | < 0.5 s |
+| CONTROL `cancel` | "never mind", "cancel that" | code | mark the top **interrupt** frame `cancelled` and pop it (never the SORT_KIT frame); if the arm is holding the item, the next planner turn decides where it goes | < 0.5 s |
+| CONTROL `agree` | "Agreed, start", **Agree & Start** | code | `contract.agreed = True`, push SORT_KIT, phase → `SORTING` | < 0.5 s |
+| ANSWER | any non-control text while a question is open; a choice button | planner | resolve the question, phase → previous, wake the loop | ack < 0.5 s, act in 1–3 s |
+| REQUEST | "pass me a motor", "which one is the screwdriver?" | planner inbox | a robot ack `chat` immediately ("On it after this move."), then handled on the next turn | ack < 0.5 s |
+
+`POST /resume` = CONTROL `done` if the top frame is `waiting_user`, otherwise CONTROL `continue`.
+
+### 5.8 Orchestrator rules (phases and the stack)
+
+- **Phases:** `IDLE` →(`/reset` or startup)→ `NEGOTIATING` →(agree)→ `SORTING` ⇄ `ASSISTING`
+  (an interrupt frame is on top) → `DONE`. `AWAITING_USER` while a question is open. Any phase
+  → `PAUSED` (user stop) or `ESTOPPED`.
+- **Stack ops** (`TaskStack`, all publish `task` events and persist `data/task_stack.json`):
+  - `push(frame)`: the current top becomes `paused`, the new frame `active`.
+  - `pop(status)`: the top ends as `done`/`failed`/`cancelled`, and the next frame below is
+    re-activated with its cursor intact.
+  - `top()`, `frames()`, `update(frame)`.
+- **An interrupt never cuts a skill mid-call.** Only STOP and safety do, via the gate. Requests
+  wait for the current skill call to return.
+- **If the arm holds a part when a DELIVER_PART is pushed:** if it's the requested kind, deliver
+  it (`deliver(target=None)`). Otherwise place it in its bin first.
+- **A step counts as done only when verified:**
+  - pick → `holding == id`
+  - place → `in_bin` matches the kind's bin
+  - deliver → `ok`
+- **Failure policy:** retry once if `retry_helps` (`frame.attempts`); otherwise, or on a second
+  failure, `ask_user` with choices.
+- **Interrupted results:** remember `safety.trips` and the pause count before each skill call. If
+  either changed, add `"interrupted": true` to the `skill` event. Tell Gemini "interrupted by a
+  safety stop: re-check the scene"; it doesn't count as an attempt.
+- **Reconcile first:** if `world.needs_reconcile`, run `detect_items(scene)` →
+  `world.reconcile(...)` before the next planner turn.
+- **SORT_KIT cursor:** `{"done", "total", "current"}`. `total` = items that were `unsorted` at
+  agree time, minus those taken by the human.
+
+### 5.9 Safety gate rules (`safety.py`)
+
+- **Frames:** `bench.scene_frame()` at `safety.fps` (12) via `asyncio.to_thread` for inference.
+  Never poll the wrist camera here.
+- **Detector:** MediaPipe Hand Landmarker, Tasks API, `RunningMode.VIDEO`, `num_hands=2`.
+  Landmarks checked: wrist and the five fingertips (0, 4, 8, 12, 16, 20).
+- **Geometry:** landmark pixel → table mm with `skills.scene_map.to_table(H, pixel)`, where
+  `H = scene.homography(frame)`. Hands are above the table, so expand zones by
+  `zone_margin_mm` (40).
+- **Trip:** any checked landmark inside `arm_zone`, or inside `handoff_zone` unless
+  `handover_allowed`, for `trip_frames` (2) consecutive frames. Then:
+  - `await bench.hold_motion("hand")`
+  - `state.hand_in_zone = True`, `trips += 1`
+  - save a JPEG to `data/safety/`
+  - publish `SAFETY trip`
+- **Clear:** no tripping landmark for `clear_seconds` (1.0) → `release_motion()` (only if
+  `motion_allowed`, so a user pause or e-stop still holds) → `SAFETY clear` →
+  `world.needs_reconcile = True`.
+- **`handover_allowed`:** the orchestrator sets it to True only while running a
+  `deliver_to_hand` call or a HOLD_BOARD frame, and False right after.
+- **Budget:** trip to `stop()` sent in under 300 ms.
+- **Testing without hands:** `SafetyGate.inject(hand_in_zone: bool)` (mock/sim only), exposed as
+  `POST /debug/hand {"in_zone": true}`.
+- **Frame source:** `FrameSource` is one of `bench` (default), `local:<index>` (laptop webcam via
+  `cv2.VideoCapture`, for W2 development) or `file:<path.mp4>`.
+
+### 5.10 `get_state()` snapshot (orchestrator → HUD; `GET /state` and SSE `snapshot`)
+
+```json
+{
+  "phase": "SORTING",
+  "rua_revision": 42,
+  "latency_ms": 1840,
+  "safety": {"hand_in_zone": false, "estop": false, "user_paused": false, "handover_allowed": false, "trips": 1, "motion_allowed": true},
+  "contract": {"agreed": true, "robot_scope": "Sort motors, wheels and tools into bins", "human_scope": "Wiring on the green perfboard (right side)", "hooks": ["pass me <part>", "hold my board", "stop"]},
+  "task_stack": [{"id": "f2", "kind": "DELIVER_PART", "label": "DELIVER_PART(motor)", "status": "active", "args": {"kind": "motor"}, "cursor": {}, "attempts": 0, "source_text": "pass me a yellow motor", "created_ts": 1795912420.1},
+                 {"id": "f1", "kind": "SORT_KIT", "label": "SORT_KIT (3/5)", "status": "paused", "args": {}, "cursor": {"done": 3, "total": 5, "current": "wheel_02"}, "attempts": 0, "source_text": "", "created_ts": 1795912400.0}],
+  "inventory": [{"id": "motor_01", "kind": "motor", "status": "sorted:motors", "box_2d": [400, 520, 470, 600], "table_mm": [261, 85], "updated_ts": 1795912410.2, "note": "placed"}],
+  "holding": null,
+  "question": null,
+  "metrics": {"parts_sorted": 3, "tasks_done": 1, "safety_trips": 1, "reply_ms_last": 420, "reply_ms_avg": 510, "model_calls": 14},
+  "logs": ["10:41:02 pick_part motor_01 → ok (18.2 s)"]
+}
+```
+
+- `task_stack` is ordered **top first**.
+- `question`: `{"id", "text", "choices": [...]}` or `null`.
+- `latency_ms`: duration of the last Gemini call.
+- `reply_ms`: from `/command` receipt to the first robot `chat` or `skill start` caused by it.
+
+### 5.11 HTTP API (`hud.py`, `http://127.0.0.1:8000`)
+
+| Method and path | Body | Response | Calls |
+|---|---|---|---|
+| `GET /` | | `static/index.html` | |
+| `GET /state` | | the §5.10 JSON | `bridge.get_state_fn()` |
+| `GET /stream` | | `text/event-stream`: first a `snapshot`, then every bus event as `data: <Event.to_dict() JSON>\n\n` | `bus.subscribe()` |
+| `GET /video` (alias `/video_feed`) | | `multipart/x-mixed-replace` MJPEG at about 10 fps | `bridge.get_frame_fn()` → JPEG bytes |
+| `POST /command` | `{"text": str, "source": "text"\|"voice"\|"button"}` | **202** `{"accepted": true, "kind": "<MessageKind>", "verb": str\|null}` | `bridge.on_command_fn(text, source)` |
+| `POST /resume` | | **202** | `bridge.on_resume_fn()` |
+| `POST /estop` | | **200** `{"stopped": true}`, returned only after `bench.stop()` | `bridge.on_estop_fn()`: hold motion, `estop = True`, phase `ESTOPPED`, no Gemini |
+| `POST /reset` | | **202** | `bridge.on_reset_fn()`: new session (clear stack, re-detect inventory, phase `NEGOTIATING`) |
+| `POST /debug/hand` | `{"in_zone": bool}` | 202 (mock/sim only) | `safety.inject(...)` |
+| `GET /data/safety/{file}` | | JPEG | static |
+
+```python
+# app/hud.py
+@dataclass
+class Bridge:
+    get_state_fn: Callable[[], dict]
+    get_frame_fn: Callable[[], bytes | None]             # latest annotated JPEG
+    on_command_fn: Callable[[str, str], Awaitable[dict]] # returns {"accepted","kind","verb"}
+    on_resume_fn: Callable[[], Awaitable[None]]
+    on_estop_fn: Callable[[], Awaitable[None]]
+    on_reset_fn: Callable[[], Awaitable[None]]
+    on_debug_hand_fn: Callable[[bool], None] | None = None
+def create_app(bridge: Bridge, bus: EventBus) -> FastAPI: ...
+```
+
+### 5.12 Module interfaces (build to these signatures)
+
+```python
+# app/task_stack.py  (W3), Stream A
+class TaskStack:
+    def __init__(self, bus: EventBus, path: Path = Path("data/task_stack.json")): ...
+    def push(self, frame: TaskFrame) -> TaskFrame
+    def pop(self, status: str = "done") -> TaskFrame | None   # re-activates the frame below
+    def top(self) -> TaskFrame | None
+    def find(self, frame_id: str) -> TaskFrame | None
+    def update(self, frame: TaskFrame) -> None                 # publishes TASK op="update"
+    def frames(self) -> list[TaskFrame]                        # top first
+    def clear(self) -> None
+
+# app/world_state.py  (W2), Stream B
+class WorldState:
+    needs_reconcile: bool
+    def __init__(self, bus: EventBus, path: Path = Path("data/world_state.json")): ...
+    def init_from_detections(self, detections: list[dict]) -> list[InventoryItem]  # [{"kind","box_2d"}]
+    def reconcile(self, detections: list[dict], *, hand_trip_since_last: bool) -> list[InventoryItem]  # changed items
+    def apply_skill_result(self, tool: str, args: dict, result: dict) -> None      # result = SkillResult.to_agent()
+    def set_status(self, item_id: str, status: str, reason: str) -> None
+    def items(self, status: str | None = None, kind: str | None = None) -> list[InventoryItem]
+    def get(self, item_id: str) -> InventoryItem | None
+    def annotate(self, frame_bgr) -> None                      # draw item boxes and ids (used by safety.annotated_jpeg)
+
+# app/safety.py  (W2)
+class SafetyGate:
+    state: SafetyState
+    def __init__(self, bench, bus: EventBus, world: WorldState, zones: dict, settings: dict): ...
+    async def run(self) -> None                                # the 12 fps loop; never raises
+    def inject(self, hand_in_zone: bool) -> None               # tests and /debug/hand
+    def latest_jpeg(self) -> bytes | None                      # annotated: zones, hand points, items, gate badge
+    def set_handover(self, allowed: bool) -> None
+
+# app/planner.py  (W3)
+class Planner:
+    calls: int; last_ms: int
+    def __init__(self, settings: dict, bus: EventBus): ...
+    async def detect_items(self, scene_jpeg: bytes) -> list[dict]   # [{"kind","box_2d"}], structured output
+    async def propose_contract(self, scene_jpeg: bytes, items: list[InventoryItem], user_goal: str) -> dict
+    async def turn(self, context: PlannerContext) -> list[ToolCall]  # function calls from one generate_content
+    # PlannerContext / ToolCall are W3-internal dataclasses in planner.py (not shared contracts)
+
+# app/orchestrator.py  (W3)
+class Orchestrator:
+    def __init__(self, bench, bus, stack, world, safety, planner, settings): ...
+    async def run(self) -> None
+    async def on_command(self, text: str, source: str) -> dict
+    async def on_resume(self) -> None
+    async def on_estop(self) -> None
+    async def on_reset(self) -> None
+    def get_state(self) -> dict                                # §5.10
+```
+
+### 5.13 Gemini planner contract
+
+**Config** (verified against `google-genai` 3.x):
+
+```python
+from google import genai
+from google.genai import types
+from skills.tools import DECLARATIONS
+
+tools = [types.Tool(function_declarations=[
+    types.FunctionDeclaration(name=d["name"], description=d["description"], parameters_json_schema=d["parameters"])
+    for d in DECLARATIONS + APP_DECLARATIONS])]
+config = types.GenerateContentConfig(
+    system_instruction=SYSTEM_PROMPT, tools=tools,
+    thinking_config=types.ThinkingConfig(thinking_level="low"), max_output_tokens=8192,
+    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True))
+client = genai.Client()  # GEMINI_API_KEY from .env
+response = await client.aio.models.generate_content(model=settings["model"], contents=[...], config=config)
+```
+
+- Model id: `gemini-4-carbon`. Confirm the exact id in AI Studio at the event.
+- `detect_items` and `propose_contract` use `response_mime_type="application/json"` and
+  `response_json_schema=...`, with no tools.
+
+**App tools** (`APP_DECLARATIONS` in `planner.py`), on top of the skill tools:
+
+| Tool | Args | Effect |
+|---|---|---|
+| `push_task` | `kind` (`DELIVER_PART`\|`HOLD_BOARD`\|`CUSTOM`), `args` (object), `source_text` | the orchestrator pushes a TaskFrame |
+| `complete_task` | `frame_id`, `outcome` (`done`\|`failed`), `note` | pop with that status |
+| `ask_user` | `question`, `choices` (string[]) | opens a question, phase `AWAITING_USER`; no more turns until answered |
+| `say` | `text` | robot `chat` event (short, plain) |
+| `update_item` | `id`, `status`, `reason` | `world.set_status` (corrections only) |
+| `hold_board` (P2) | `tilt_deg` | W1 skill |
+
+**Turn rules** (enforced in code, not just the prompt):
+
+- At most **one robot-motion tool** per turn (`pick_part`, `place_in_bin`, `deliver_to_hand`,
+  `park_arm`, `hold_board`). Any extra motion calls get the error "one motion per turn".
+- App tools are unlimited and run first.
+- `stop_arm` is **not** given to Gemini; stopping is code-only.
+
+**Per-turn `contents`** (rebuilt each turn; no long history):
+
+1. A text state block:
+   - phase
+   - the top frame and the paused frames (labels and cursors)
+   - the inventory table (id, kind, status, box_2d)
+   - `holding`
+   - bins
+   - the last 6 skill results (`to_agent()` dicts, with `interrupted` flags)
+   - new inbox messages (role user, with source)
+   - the open question, if any
+2. The latest scene JPEG, `types.Part.from_bytes(data=jpeg, mime_type="image/jpeg")`.
+3. The instruction: "Decide the next step for the top frame."
+
+**System prompt must say:**
+
+- **Role:** a workbench partner. The person's build zone is off-limits.
+- **Targets:** give pick targets as `box_2d` from the image just shown; label = inventory id.
+- **Sort mapping:** motor → motors, wheel → wheels, tool → tools.
+- **Requests and interrupts:**
+  - Handle new user requests by pushing a task.
+  - After an interrupt is done, `complete_task` it; sorting resumes automatically.
+- **Failures:**
+  - Retry once when `retry_helps`, otherwise `ask_user`.
+  - After an `interrupted` result, look again before acting.
+- **Never invent items:** if the scene and the inventory disagree, call `update_item` with a
+  reason.
+- **Style:** be brief. One `say` per turn at most, and only when it helps the person.
+
+### 5.14 Config files
+
+`benchmate/config/settings.yaml`:
+
+```yaml
+mode: mock                 # mock | sim | real   (CLI --mode overrides)
+model: gemini-4-carbon
+thinking_level: low
+max_output_tokens: 8192
+scene_camera: null         # null = take SceneMap.camera (phone_overhead real, sim_overhead sim)
+hud: {host: 127.0.0.1, port: 8000, video_fps: 10}
+safety: {fps: 12, trip_frames: 2, clear_seconds: 1.0, zone_margin_mm: 40, hand_model: models/hand_landmarker.task}
+kinds: {motor: motors, wheel: wheels, tool: tools}
+demo: {max_items: 5}
+```
+
+`benchmate/config/zones.json` holds polygons in **table mm**, robot frame, clockwise. W2 measures
+the real ones; these are placeholders:
+
+```json
+{
+  "arm_zone":     [[110, 230], [400, 230], [400, -150], [110, -150]],
+  "handoff_zone": [[150, -160], [300, -160], [300, -260], [150, -260]],
+  "build_zone":   [[100, -270], [420, -270], [420, -480], [100, -480]],
+  "input_mat":    [[180, 160], [340, 160], [340, -40], [180, -40]]
+}
+```
+
+The bins come from `config/scene_map.json` (`SceneMap.bins`), not from `zones.json`.
+
+---
+
+## 6. Setup and running
+
+From `benchmate/`:
+
+```sh
+uv sync --group dev --extra gemini
+# W3 adds these in the first commit:
+uv add fastapi "uvicorn[standard]" pyyaml mediapipe python-dotenv
+cp .env.example .env            # add GEMINI_API_KEY; LiveKit keys for the phone camera (real mode)
+uv run pytest tests/test_*.py   # fast tests
+```
+
+**Modes**
+
+| Mode | Command | Needs |
+|---|---|---|
+| mock | `uv run python -m app.main --mode mock` | nothing (synthetic scene, fake hand via `/debug/hand`) |
+| sim | `sim/setup.sh` (once), `sim/up.sh`, then `uv run python -m app.main --mode sim` | MuJoCo; `BenchMate.connect(sim=True)` |
+| real | RUA station running with the SO-101 profile and LiveKit cameras, then `uv run python -m app.main --mode real` | calibrated arm, `phone_overhead` and `wrist` cameras, scene map, zones |
+
+Then open <http://127.0.0.1:8000>.
+
+**Only one process may hold the arm lease.** Stop `app.main` before running
+`tests/sim_*.py` or `scripts/*`.
+
+**MediaPipe model:** download `hand_landmarker.task` to `benchmate/models/`, and add `models/` to `benchmate/.gitignore` (W3, first commit). The
+standard URL is
+`https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task`;
+check that it downloads on the venue network early.
+
+---
+
+## 7. Work streams
+
+Each stream can be built **in parallel against the mock**. "Provides" is what other streams
+import, so do it first. "Done when" is the acceptance check.
+
+### W1: Robot and skills (owner: ____)
+
+**Mission:** the arm works on the real bench, and the motion gate exists.
+**Owns:** `skills/*`, `stubs/mock_robot.py`, `scripts/*`, `sim/*`, calibration files in `config/`.
+**Provides, first hour:** `hold_motion`, `release_motion`, `motion_held` and `revision` on
+`BenchMate` **and** `MockBenchMate` (§5.3), with a test in `tests/test_mock_robot.py`.
+
+| Pri | Task | Done when |
+|---|---|---|
+| P0 | Motion gate in `arm.py`, `api.py` and the mock (§5.3) | mock test: `hold_motion` during a delayed `pick` blocks until `release_motion`; sim: the arm brakes mid-move and resumes |
+| P0 | Hardware bring-up: clamp the base, `so101-calibrate`, set table height and speed cap in the profile, check manual control | the arm moves to home under RUA |
+| P0 | Cameras: phone overhead via `scripts/phone.sh` (`phone_overhead`), wrist camera | `curl http://127.0.0.1:8792/cameras` lists both |
+| P0 | Calibrate: `scripts/calibrate_wrist.py` (held-out error < 5 mm), `scripts/map_scene.py markers`, then `bins`, named **motors**, **wheels**, **tools** | `map_scene.py show` looks right |
+| P0 | Real-gripper tuning: jaw opening vs gap (`grasp_plan.py`), close speed (`arm.py`), grip floor (`pick.py`) | 8/10 picks of motor and wheel; 5/5 screwdriver or drop it |
+| P0 | Real place and deliver | 5/5 into bins; 3/5 into a flat open hand |
+| P1 | `revision()` from the RUA arm state | the HUD shows a changing `RUA REV` |
+| P1 | Trial log in `data/runs.jsonl` per skill call: tool, ms, code | |
+| P2 | `hold_board(tilt_deg)` skill plus tool declaration: the board is propped on a block so its edge is graspable; grasp the edge, lift, tilt, hold; `set_down()` on done | holds 20 s without slipping |
+
+**Test without others:** `tests/test_mock_robot.py`, `tests/sim_*.py`.
+
+### W2: Perception, safety and inventory (owner: ____), Stream B
+
+**Mission:** a hand in the arm's area stops the arm within 300 ms, and the inventory is always
+true.
+**Owns:** `app/safety.py`, `app/world_state.py`, `config/zones.json`, `tests/test_world_state.py`,
+`tests/test_safety.py`.
+**Provides, first hour:** `WorldState` with all methods (§5.12) working on fake detections, and
+`SafetyGate.inject()` plus `latest_jpeg()` returning the scene with zones drawn.
+
+| Pri | Task | Done when |
+|---|---|---|
+| P0 | `WorldState`: ids, transitions per §5.5, `apply_skill_result` for pick/place/deliver results (use the mock's `to_agent()` outputs), persist `data/world_state.json` | unit tests cover every row of §5.5 |
+| P0 | `SafetyGate.run()`: `FrameSource` (`bench`, `local:0`, `file:`), MediaPipe Tasks hand landmarker, pixel → table mm via scene homography, zone test with margin, trip/clear with hysteresis (§5.9) | with a laptop webcam (`local:0`) and a printed zone: trips within 300 ms, clears 1 s after |
+| P0 | Call `bench.hold_motion("hand")` / `release_motion()`; respect `state.motion_allowed` and `handover_allowed`; publish `SAFETY` events; save the trip JPEG | the mock shows `motion_held` toggling; events appear on the bus |
+| P0 | `latest_jpeg()`: scene plus zone polygons (projected with `to_pixel`), hand points (red when tripping), item boxes from the inventory, small gate badge | `/video` shows it |
+| P1 | `reconcile(detections, hand_trip_since_last)`, matching per §5.5 | a test where motor_02 vanishes after a trip → `taken_by_human` |
+| P1 | Measure the real `zones.json` with the scene map (click the corners like `map_scene.py bins`, or measure with a ruler from the base) | zone outlines match the tape on the table in `/video` |
+| P2 | Cheap local presence check per unsorted item: a patch diff vs the turn-0 crop, to set `needs_reconcile` without a trip | |
+
+**Test without others:** `MockBenchMate.scene_frame()` (synthetic) plus `local:0` webcam for hands.
+Feed `WorldState` with hand-written detection lists.
+
+**Gotchas:**
+- `mediapipe` 1.2.x has **no `mp.solutions`**; use `mp.tasks.vision.HandLandmarker` with
+  `mp.tasks.BaseOptions(model_asset_path=...)` and `detect_for_video(mp.Image(...), ts_ms)`.
+- MediaPipe pulls in `opencv-contrib-python` alongside `opencv-python-headless`. Both imported
+  fine together in testing; if `cv2` breaks, uninstall one.
+- `deliver` finds the hand by **skin colour**, so keep skin-toned props off the table.
+
+### W3: Orchestrator, planner and task stack (owner: ____), Stream A
+
+**Mission:** Gemini drives sorting, interrupts push and pop cleanly, and STOP/CONTROL always
+work instantly.
+**Owns:** `app/main.py`, `app/orchestrator.py`,
+`app/planner.py`, `app/task_stack.py`, `config/settings.yaml`, `pyproject.toml` dependencies, and
+their tests.
+**Provides, first 30 minutes:** dependencies (`contracts.py` is already in the repo); a `main.py` that
+runs mock bench, bus and HUD stub so W4 can connect; `Orchestrator.get_state()` returning the
+§5.10 shape, even with fake values.
+
+| Pri | Task | Done when |
+|---|---|---|
+| P0 | `TaskStack` per §5.8, persisted | tests: push/pop restores the cursor; cancel never pops SORT_KIT |
+| P0 | `on_command`: `classify_message` → STOP/CONTROL in code (§5.7); `chat` events; 202 reply in < 50 ms | test with the mock: STOP calls `hold_motion` within 0.5 s while a skill runs |
+| P0 | `Planner.turn` with Gemini 4 Carbon (§5.13): state block plus scene image → function calls; one-motion rule; app tools | mock mode: sorts all 5 mock items with `failure_rate=0` |
+| P0 | Main loop: `bench_lock`, skill dispatch via `skills.tools.call`, `world.apply_skill_result`, interrupted flag, retry-once-then-ask, `handover_allowed` around deliver | mock with `failure_rate=0.2`: finishes or asks, never hangs |
+| P0 | Interrupt flow: "pass me a motor" → `push_task(DELIVER_PART)` → deliver → `complete_task` → SORT_KIT resumes at the same cursor | mock end to end, visible in `/state` |
+| P0 | `on_estop`, `on_resume`, `on_reset` | e-stop returns only after `bench.stop()` |
+| P1 | Turn 0: `detect_items` → `world.init_from_detections` → `propose_contract` → `contract` event → wait for agree | the HUD shows the contract card; agree starts sorting |
+| P1 | Metrics: parts_sorted, tasks_done, safety_trips, reply_ms, model_calls, latency_ms | |
+| P1 | Fast path: after a SORT_KIT pick succeeds, place into `KIND_TO_BIN[kind]` without asking Gemini | saves 1 model call per item |
+| P2 | `hold_board` wiring: HOLD_BOARD frame waits as `waiting_user` until "done" / Resume | |
+
+**Test without others:** `MockBenchMate` plus a `FakePlanner` that returns scripted tool calls,
+so the loop can be tested without API calls. Use `SafetyGate.inject` (or a stub) to test pause
+and resume.
+
+### W4: HUD, voice, demo and submission (owner: ____)
+
+**Mission:** the room sees both memory streams live, and we submit on time.
+**Owns:** `app/hud.py`, `static/index.html`, the table setup and props, video, submission text,
+pitch.
+**Provides, first hour:** `create_app(bridge, bus)` running against the stub `get_state()`.
+
+| Pri | Task | Done when |
+|---|---|---|
+| P0 | FastAPI endpoints per §5.11, including SSE (`snapshot` first) and MJPEG | `curl -N /stream` streams events; `/video` plays in Chrome |
+| P0 | `index.html`, 100vh 3-column dark layout (PDF "GUI side"): top bar (phase badge; safety badge green/amber-pulsing/red; RUA rev; latency); left: contract card plus Agree & Start, the stack (active amber/cyan border, paused frames dimmed with cursor); centre: `/video` plus the event stream; right: the inventory table with status pills, text input, **Resume**, big red **EMERGENCY STOP** | every element updates from SSE without a page reload |
+| P0 | Event stream shows only "agreed" events (`chat`, `task`, `skill`, `safety`, `inventory`); `log` goes to a collapsible debug panel | |
+| P0 | Table: tape the zones to match `zones.json`, 4 ArUco markers, 3 labelled bins, parts spread 4–5 cm apart on a matte mat, perfboard on the right | W2 confirms the overlay lines up |
+| P1 | Voice: Web Speech API (Chrome) push-to-talk → `POST /command {"source":"voice"}` | "stop" by voice halts the arm |
+| P1 | Safety hazard thumbnail from `snapshot_jpeg`, and a metrics strip | |
+| P0 (14:30 on) | Submission: one-liner, paragraph, record the video (§9), upload **public** to YouTube, make the repo public, submit by 16:30 | links work in a private window |
+| P0 | 3-minute pitch and Q&A prep | rehearsed twice |
+
+**Test without others:** run `hud.py` with a fake `Bridge` and a script that publishes sample
+events.
+
+---
+
+## 8. Integration plan and timeline
+
+| Time | Goal | Gate |
+|---|---|---|
+| 10:30–10:50 | W3 commits dependencies, `settings.yaml`, a skeleton `main.py`. Everyone pulls `main`. | `uv run python -m app.main --mode mock` serves the stub HUD |
+| 10:50–12:00 | Parallel P0 work against the mock. W1 owns the real arm. | |
+| **12:00 checkpoint 1** | **Mock:** sort plus STOP plus HUD live. **Real:** W1 picks and places one part. | merge all to `main` |
+| 12:00–13:00 | Real mode: Gemini sorts on the real arm; W2 hand gate on the real camera | |
+| 13:00–13:30 | Lunch in shifts; the arm never idles | |
+| 13:30–14:30 | Interrupt (deliver to hand plus resume), reconcile after hand trip, turn-0 contract, voice | |
+| **14:30 checkpoint 2** | One full demo run (§9) on the real arm | merge |
+| 14:30–15:00 | HOLD_BOARD, **only if** the 14:30 run was clean | |
+| **15:00 feature freeze** | Only bug fixes after this | |
+| 15:00–15:45 | W4 records several video takes while the others run reliability tests | |
+| 15:45–16:30 | Upload (public), repo public, write the one-liner and paragraph | |
+| **16:30 submit** | 30 minutes of buffer before the 17:00 hard stop | |
+| 17:00–18:00 | Pitch rehearsal | |
+
+**Real-arm slots:** W1 until 12:00, then turns of 20 minutes or less, booked in the team chat.
+
+---
+
+## 9. Demo script (video and live)
+
+1. Parts spread on the mat. The person types or says: "Sort these into motors, wheels and
+   tools. I'm wiring on the right." BenchMate lists the parts and proposes the split →
+   **Agree & Start**.
+2. The arm sorts. The HUD shows `SORT_KIT (1/5)…(2/5)` and the inventory pills turn
+   `sorted:*`.
+3. The person reaches in and takes a wheel. The gate goes amber, the arm freezes
+   ("HAND DETECTED · RUA HELD"). The hand leaves → clear → reconcile → the wheel shows as
+   `taken_by_human`, and the total drops.
+4. "Pass me a yellow motor." `DELIVER_PART(motor)` pushes over `SORT_KIT (2/4)` (dimmed). The arm
+   puts a motor in the open hand → pop → sorting resumes at the same item.
+5. Optional: "hold my board at 45 degrees" … "done".
+6. Someone says "stop" mid-move: the arm halts instantly. "Continue": it resumes.
+7. End: everything sorted, metrics on screen.
+
+**For the 1-minute video:** steps 2–4 and 6, cut tight, with the HUD and the arm side by side
+(screen recording plus a phone video).
+
+---
+
+## 10. If we're behind, cut in this order
+
+1. HOLD_BOARD
+2. Voice (keep text)
+3. The turn-0 contract (hard-code the inventory from one `detect_items` call, start immediately)
+4. Reconcile (keep the hand stop itself)
+5. The live finals demo (play the best recorded take and narrate)
+
+**Never cut:** the hand-in-zone stop, STOP/e-stop, or the deliver interrupt with resume.
+
+---
+
+## 11. Submission checklist (due 16:30, hard stop 17:00)
+
+- [ ] One-liner about the team's background
+- [ ] One paragraph: the story behind the project (interruptible co-pilot, two memory streams,
+      safety gate that never waits for the model)
+- [ ] A 1-minute demo video on YouTube, **Public** (not unlisted), link checked in a private
+      window
+- [ ] GitHub repo **public**, README updated with how to run, and this file included
+- [ ] Credits: Hebbian RUA SDK and Gemini 4 Carbon both visibly used (required)
+
+---
+
+## 12. Gotchas, collected
+
+- **Lease:** `BenchMate.connect` holds the arm lease for the whole run. A second process that
+  tries to drive the arm will fail.
+- **Overhead camera:** real `phone_overhead` needs LiveKit keys in `.env` and
+  `scripts/phone.sh`. The sim runs `--local-only-no-remote-cameras`, which also disables RUA
+  recording.
+- **Straight-down grasps** hit the wrist joint limit in many spots. The skills already tilt
+  automatically; don't override orientations.
+- **Deliver limits:** the hand must be open, still, ≤ ~5 cm above the table and near the arm.
+  On doubt the arm keeps holding the part (`no_hand`).
+- **Pens and thin round parts** slip; keep them out of the demo.
+- **Speed:** picks are 15–30 s in sim, so keep the demo to 4–5 parts.
+- **Two OpenCV packages** after adding mediapipe; see W2 gotchas.
+- **RUA docs vs code:** the in-repo RUA docs can lag v0.1.8. When in doubt, read the
+  installed package (`.venv/lib/python3.12/site-packages/hebbian_rua/`).
+- **Gemini model id:** confirm it at the event; keep it in `settings.yaml`, never hard-coded.

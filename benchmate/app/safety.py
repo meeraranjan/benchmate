@@ -19,8 +19,21 @@ Moving bubbles (the default):
 `bench.state()` is read in its own light loop (`state_hz`, 5 Hz), never once per frame. The loop
 keeps at most one call in flight and never cancels it. When the last good reading is older than
 `state_stale_s` (state() failing, slow, or not there), the gate **falls back** to the fixed
-`arm_zone` from `config/zones.json`, so safety never stops working. While `handover_allowed`
-is on (a deliver or hold-board is running), the hand check is skipped entirely.
+`arm_zone` from `config/zones.json`, so safety never stops working.
+
+Close work (`handover_allowed`: a hand-over, hold-board or set-down, where the person's hand is
+meant to be at the gripper). The gate does NOT switch off; it guards differently:
+
+- **Gripper end free:** a hand may be within `close_tool_free_mm` (180) of the tool, along the arm.
+- **Arm body guarded:** a hand bubble (at least `close_hand_radius_mm`, 40) touching the capsule
+  from the base to `close_tool_free_mm` short of the tool trips, as in normal work.
+- **No fast moves near a hand:** a hand within `close_near_tool_mm` (80) of the tool trips when
+  the tool moves faster than `close_max_speed_mm_s` (150). Hand-over moves run at ~0.3 rad/s
+  (~75 mm/s at the gripper) and pass; a full-speed move (~2 rad/s, ~500 mm/s) is held.
+- **Arm position unknown** (stale `state()`): any hand trips, since the gate can't tell where the
+  arm is.
+
+Tool speed comes from the `state()` readings: displacement over the last `speed_window_s` (0.25).
 
 Everything else follows AGENTS.md 5.9: `hold_motion("hand")`, SAFETY trip/clear events, a trip
 JPEG in `data/safety/`, `world.needs_reconcile = True` on clear, and release only while
@@ -136,6 +149,12 @@ class SafetyGate:
         self.state_timeout_s = float(safety.get("state_timeout_s", 0.2))
         self.state_stale_s = float(safety.get("state_stale_s", 0.6))
         self.hand_model = safety.get("hand_model", "models/hand_landmarker.task")
+        # Close work (handover_allowed): see the module docstring.
+        self.close_tool_free_mm = float(safety.get("close_tool_free_mm", 180))
+        self.close_hand_radius_mm = float(safety.get("close_hand_radius_mm", 40))
+        self.close_near_tool_mm = float(safety.get("close_near_tool_mm", 80))
+        self.close_max_speed_mm_s = float(safety.get("close_max_speed_mm_s", 150))
+        self.speed_window_s = float(safety.get("speed_window_s", 0.25))
         self.source = str(settings.get("frame_source", safety.get("frame_source", "bench")))
         self.safety_dir = Path(settings.get("safety_dir", "data/safety"))
 
@@ -147,6 +166,8 @@ class SafetyGate:
         # Latest arm reading from the state loop: tool (x, y) in mm and when it arrived.
         self._tool_xy: tuple[float, float] | None = None
         self._tool_ts = 0.0
+        self._tool_track: list[tuple[float, float, float]] = []   # (t, x, y) readings, for speed
+        self._last_reasons: list[str] = []                        # why each hand tripped (close work)
         self._state_call: asyncio.Task | None = None   # the one bench.state() call in flight
         self._mode_logged: str | None = None
         self._state_failing = False
@@ -180,7 +201,8 @@ class SafetyGate:
     # ---- public surface (AGENTS.md 5.12) -------------------------------------------------
 
     def set_handover(self, allowed: bool) -> None:
-        """While True (a deliver / hold-board is running) the hand check is skipped."""
+        """While True (a hand-over / hold-board / set-down), close-work rules apply: hands may be
+        at the gripper, but not on the arm body, and the arm may not move fast near them."""
         self.state.handover_allowed = allowed
 
     def inject(self, hand_in_zone: bool) -> None:
@@ -216,6 +238,15 @@ class SafetyGate:
         if self._tool_xy is None or time.monotonic() - self._tool_ts > self.state_stale_s:
             return None
         return self._tool_xy
+
+    @property
+    def tool_speed_mm_s(self) -> float | None:
+        """Tool speed over the last `speed_window_s`, from state() readings; None if unknown."""
+        if self.tool_xy is None or len(self._tool_track) < 2:
+            return None
+        t1, x1, y1 = self._tool_track[-1]
+        t0, x0, y0 = self._tool_track[0]
+        return math.hypot(x1 - x0, y1 - y0) / (t1 - t0) if t1 > t0 else None
 
     @property
     def mode(self) -> str:
@@ -273,6 +304,13 @@ class SafetyGate:
                 if not (math.isfinite(x) and math.isfinite(y)):
                     raise ValueError(f"bad tool_mm {tool!r}")
                 self._tool_xy, self._tool_ts = (x, y), time.monotonic()
+                now = self._tool_ts
+                if self._tool_track and now - self._tool_track[-1][0] > self.state_stale_s:
+                    self._tool_track.clear()   # a gap in readings: a speed across it would read low
+                self._tool_track.append((now, x, y))
+                # Keep the newest reading plus those inside the window (at least two, for a speed).
+                while len(self._tool_track) > 2 and now - self._tool_track[1][0] >= self.speed_window_s:
+                    self._tool_track.pop(0)
                 self._state_failing = False
         except Exception as exc:
             if not self._state_failing:   # log the first failure, not every 200 ms
@@ -297,6 +335,9 @@ class SafetyGate:
 
         if not self.state.hand_in_zone and self._trip_run >= self.trip_frames:
             reason = "hand near arm" if self.mode == "bubbles" else "hand in arm zone (no arm state)"
+            close = [r for r in self._last_reasons if r]
+            if self.state.handover_allowed and close:
+                reason = f"close work: {close[0]}"
             await self._apply(True, reason=reason)
         elif self.state.hand_in_zone and not tripping and (now - self._last_trip_ts) >= self.clear_seconds:
             await self._apply(False, reason="hand left")
@@ -376,8 +417,15 @@ class SafetyGate:
         hands_mm = [_px_to_mm(H, h) for h in hands]
         self._last_circles = [hand_circle(h, self.hand_radius_mm) for h in hands_mm]
         tool = self.tool_xy
+        self._last_reasons = []
         if self.state.handover_allowed:
-            hits = [False] * len(hands)   # a handover is running: hands are meant to be near the arm
+            # Close work: hands are meant to be at the gripper, so use the close-work rules.
+            self._last_circles = [hand_circle(h, self.close_hand_radius_mm) for h in hands_mm]
+            hits = []
+            for circle in self._last_circles:
+                why = self._close_work_hit(circle, tool)
+                hits.append(why is not None)
+                self._last_reasons.append(why or "")
         elif tool is not None:
             hits = [circle_hits_capsule(c, tool, self.robot_radius_mm) for c in self._last_circles]
         else:
@@ -385,6 +433,31 @@ class SafetyGate:
             hits = [any(self._in_arm_zone(x, y) for (x, y) in h[list(HAND_POINTS)]) for h in hands_mm]
         self._last_hits = hits
         return any(hits)
+
+    def close_body_end(self, tool) -> tuple[float, float] | None:
+        """Where the guarded arm body ends in close work: `close_tool_free_mm` short of the tool
+        along the base-tool line. None when the tool is closer to the base than that."""
+        length = math.hypot(tool[0] - ARM_BASE_MM[0], tool[1] - ARM_BASE_MM[1])
+        if length <= self.close_tool_free_mm:
+            return None
+        k = (length - self.close_tool_free_mm) / length
+        return ARM_BASE_MM[0] + k * (tool[0] - ARM_BASE_MM[0]), ARM_BASE_MM[1] + k * (tool[1] - ARM_BASE_MM[1])
+
+    def _close_work_hit(self, circle, tool) -> str | None:
+        """Why this hand trips the gate in close work, or None if it may stay."""
+        cx, cy, r = circle
+        if tool is None:
+            return "hand near the arm, arm position unknown"
+        body_end = self.close_body_end(tool)
+        if body_end is not None and circle_hits_capsule(circle, body_end, self.robot_radius_mm):
+            return "hand on the arm body"
+        if body_end is None and math.hypot(cx - ARM_BASE_MM[0], cy - ARM_BASE_MM[1]) < r + self.robot_radius_mm:
+            return "hand at the arm base"
+        speed = self.tool_speed_mm_s
+        near = math.hypot(cx - tool[0], cy - tool[1]) - r < self.close_near_tool_mm
+        if near and speed is not None and speed > self.close_max_speed_mm_s:
+            return f"arm moving fast ({speed:.0f} mm/s) near a hand"
+        return None
 
     def _homography(self, frame: np.ndarray) -> np.ndarray | None:
         if self._fixed_H is not None:
@@ -439,7 +512,14 @@ class SafetyGate:
         hot = _RED if self._last_tripping else None
         if H is not None:
             tool = self.tool_xy
-            if tool is not None:
+            if tool is not None and self.state.handover_allowed:
+                # Close work: the guarded body capsule, and the free zone round the gripper.
+                body_end = self.close_body_end(tool)
+                if body_end is not None:
+                    self._poly(frame, H, capsule_outline(ARM_BASE_MM, body_end, self.robot_radius_mm), hot or _AMBER, 2)
+                self._poly(frame, H, circle_outline(tool[0], tool[1], self.close_near_tool_mm), _CYAN, 1)
+                cv2.circle(frame, tuple(_mm_to_px(H, [tool]).astype(int)[0]), 4, _CYAN, -1)
+            elif tool is not None:
                 outline = capsule_outline(ARM_BASE_MM, tool, self.robot_radius_mm)
                 self._poly(frame, H, outline, hot or _AMBER, 2)
                 base_px, tool_px = _mm_to_px(H, [ARM_BASE_MM, tool]).astype(int)
@@ -457,7 +537,7 @@ class SafetyGate:
         return frame
 
     def _hand_colour(self, i: int):
-        if self.state.handover_allowed:
+        if self.state.handover_allowed and not (i < len(self._last_hits) and self._last_hits[i]):
             return _CYAN
         return _RED if i < len(self._last_hits) and self._last_hits[i] else _GREEN
 
@@ -476,7 +556,7 @@ class SafetyGate:
         elif self.state.user_paused:
             text, colour = "PAUSED", _AMBER
         elif self.state.handover_allowed:
-            text, colour = "HANDOVER - HAND CHECK OFF", _CYAN
+            text, colour = "CLOSE WORK - ARM BODY GUARDED", _CYAN
         else:
             text, colour = "CLEAR", _GREEN
         cv2.rectangle(frame, (6, 6), (6 + 13 * len(text), 34), (30, 30, 30), -1)

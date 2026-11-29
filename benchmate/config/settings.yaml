@@ -17,6 +17,12 @@ safety:                    # W2's gate (AGENTS.md §5.9): moving bubbles, fixed 
   state_stale_s: 0.3       # no fresh arm state for this long -> fall back to the fixed arm_zone
   zone_margin_mm: 40       # fallback only: arm_zone grown by this (hands float above the table)
   hand_model: models/hand_landmarker.task
+  # Close work (hand-over, hold-board, set-down): hands may be at the gripper, not on the arm (AGENTS.md §5.9)
+  close_tool_free_mm: 180  # a hand may be this close to the tool, along the arm
+  close_hand_radius_mm: 40 # hand bubble in close work (its landmarks' spread still counts)
+  close_near_tool_mm: 80   # a hand this near the tool ...
+  close_max_speed_mm_s: 150 # ... holds the arm if the tool moves faster than this (hand-over ~75 mm/s)
+  speed_window_s: 0.25     # tool speed = displacement over this long, from state() readings
 world:                     # keeping the inventory up to date (AGENTS.md §5.8)
   refresh_s: 20            # re-check the table this often while sorting (between moves, gripper empty); 0 = off
   refresh_idle_s: 60       # and this often once everything is sorted (new parts restart sorting); 0 = off

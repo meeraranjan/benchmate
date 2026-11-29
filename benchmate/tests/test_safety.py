@@ -241,17 +241,81 @@ async def test_two_hands_any_one_trips():
     assert gate._hands_trip(FRAME, [far, near]) is True
 
 
-async def test_handover_skips_the_check():
+def moving(gate, speed_mm_s, tool=(250.0, 0.0)):
+    """Pretend the last state() readings show the tool moving at this speed, ending at `tool`."""
+    import time as _time
+    now = _time.monotonic()
+    gate._tool_xy, gate._tool_ts = tool, now
+    gate._tool_track = [(now - 0.2, tool[0] - speed_mm_s * 0.2, tool[1]), (now, *tool)]
+
+
+async def test_handover_lets_a_hand_be_at_the_gripper():
+    """Close work: a hand right at the gripper is allowed while the arm holds still or moves
+    slowly (a hand-over runs at ~75 mm/s)."""
     gate, bench, _, _ = make_gate()
     bench.tool_mm = [250, 0, 80]
     await gate.poll_arm_state()
     hand = [hand_at(gate, 260, 0)]                  # right on the gripper
-    assert gate._hands_trip(FRAME, hand) is True
+    assert gate._hands_trip(FRAME, hand) is True     # normal work: trips
     gate.set_handover(True)
-    assert gate._hands_trip(FRAME, hand) is False
-    bench.state_error = ConnectionError("down")     # handover also skips the zones fallback
+    moving(gate, 0)
+    assert gate._hands_trip(FRAME, hand) is False   # holding still: the hand may be there
+    moving(gate, 75)
+    assert gate._hands_trip(FRAME, hand) is False   # slow hand-over approach
+
+
+async def test_handover_still_guards_the_arm_body():
+    gate, bench, _, _ = make_gate()
+    gate.set_handover(True)
+    moving(gate, 0, tool=(300.0, 0.0))
+    assert gate._hands_trip(FRAME, [hand_at(gate, 70, 40)]) is True      # on the upper arm, by the base
+    assert gate._last_reasons == ["hand on the arm body"]
+    assert gate._hands_trip(FRAME, [hand_at(gate, 300, -350)]) is False  # working off to the side
+
+
+async def test_handover_holds_a_fast_move_near_a_hand():
+    gate, bench, _, _ = make_gate()
+    gate.set_handover(True)
+    hand = [hand_at(gate, 280, 0)]
+    moving(gate, 500, tool=(250.0, 0.0))                                # a full-speed move
+    assert gate._hands_trip(FRAME, hand) is True
+    assert gate._last_reasons[0].startswith("arm moving fast")
+    assert gate._hands_trip(FRAME, [hand_at(gate, 200, -350)]) is False  # fast, but the hand is far
+
+
+async def test_handover_with_unknown_arm_position_trips_on_any_hand():
+    gate, bench, _, _ = make_gate()
+    bench.tool_mm = [250, 0, 80]
+    await gate.poll_arm_state()
+    gate.set_handover(True)
+    bench.state_error = ConnectionError("down")
     gate._tool_ts -= 10
-    assert gate.mode == "zones" and gate._hands_trip(FRAME, hand) is False
+    assert gate.mode == "zones"
+    assert gate._hands_trip(FRAME, [hand_at(gate, 260, 0)]) is True
+
+
+async def test_tool_speed_from_state_readings():
+    gate, bench, _, _ = make_gate()
+    for x in (200, 210, 220):
+        bench.tool_mm = [x, 0, 80]
+        await gate.poll_arm_state()
+        await asyncio.sleep(0.05)
+    assert 50 < gate.tool_speed_mm_s < 400   # ~20 mm over ~0.1 s
+
+
+async def test_close_work_trip_holds_motion_with_its_reason(tmp_path):
+    gate, bench, bus, _ = make_gate(tmp_path)
+    gate.set_handover(True)
+    moving(gate, 0, tool=(300.0, 0.0))
+    gate._ensure_tracker = _noop
+    gate._detect_hands = lambda frame: [hand_at(gate, 70, 40)]
+    await gate._step(FRAME)
+    assert bench.motion_held and bench.hold_reasons == ["hand"]
+    assert safety_events(bus)[-1].payload["reason"] == "close work: hand on the arm body"
+
+
+async def _noop():
+    return None
 
 
 # ---- state() failure -> fixed-zone fallback ----------------------------------------------

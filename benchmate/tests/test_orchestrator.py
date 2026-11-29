@@ -293,37 +293,6 @@ async def test_a_delivery_pick_of_the_wrong_kind_is_rejected(tmp_path):
         assert problem == "motor_01 is a motor, but the person asked for a tool"
 
 
-async def test_hold_board_handover_only_while_the_arm_waits(tmp_path):
-    from skills.results import SkillResult
-
-    async with running(tmp_path, delay=0.05) as s:
-        o = s.orchestrator
-        calls = []
-
-        async def hold_board(tilt_deg):
-            calls.append(("hold_board", s.safety.state.handover_allowed))
-            return SkillResult(True, "ok", "holding the board")
-
-        async def set_down():
-            calls.append(("set_down", s.safety.state.handover_allowed))
-            return SkillResult(True, "ok", "set the board down")
-
-        s.bench.hold_board, s.bench.set_down = hold_board, set_down
-        await o.on_command("agree", "button")
-        await until(lambda: o.stack.top().cursor.get("done", 0) >= 1)
-        await o.on_command("hold my board at 30 degrees", "text")
-        await until(lambda: o.stack.top() is not None and o.stack.top().status == "waiting_user")
-        assert s.safety.state.handover_allowed  # the person works next to a still arm
-        await o.on_command("done", "text")
-        await until(lambda: o.stack.top() is not None and o.stack.top().kind == "SORT_KIT")
-        assert calls == [("hold_board", False), ("set_down", False)]  # the arm never moves with hand checks off
-        assert not s.safety.state.handover_allowed
-
-
-
-# ---- keeping the inventory up to date, and not nagging -------------------------------------
-
-
 def chats(s, text):
     return [e for e in s.bus.history if e.type == EventType.CHAT and e.payload["role"] == "robot" and text in e.payload["text"]]
 

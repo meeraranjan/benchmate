@@ -120,7 +120,8 @@ for the TOP task frame by calling tools.
 - Pick targets: give target as {"box_2d": [ymin, xmin, ymax, xmax]} (0-1000) taken from the image
   you were just shown, and label = the part's inventory id (e.g. motor_01). Always set label.
 - New user requests: push_task (DELIVER_PART with args {"kind": ...}, or HOLD_BOARD with
-  {"tilt_deg": ...}). For DELIVER_PART, pick_part the requested part (label = its id); handing it
+  {"tilt_deg": <the board's angle from the table they asked for, default 45>}; the hand-over
+  and holding are done for you). For DELIVER_PART, pick_part the requested part (label = its id); handing it
   to the person is done for you. When an interrupt task is finished, complete_task it; sorting
   resumes automatically.
 - Failures: retry once when retry_helps is true, otherwise ask_user with short choices.
@@ -397,7 +398,7 @@ def rules_turn(ctx: PlannerContext) -> list[ToolCall]:
             elif any(w in text for w in ("try", "again", "ready", "yes", "ok", "open")):
                 continue  # retry: the top frame below picks it up again
             # anything else typed while a question was open is treated as a request
-        if "hold" in text and "board" in text:
+        if "hold" in text and any(w in text for w in ("board", "pcb", "circuit")):
             tilt = re.search(r"(\d+)\s*(?:°|deg)", text)
             calls.append(ToolCall("push_task", {"kind": "HOLD_BOARD", "args": {"tilt_deg": int(tilt.group(1)) if tilt else 45}, "source_text": message["text"]}))
             return calls
@@ -430,6 +431,8 @@ def rules_turn(ctx: PlannerContext) -> list[ToolCall]:
             # Pick first; the orchestrator hands the held part over (a short handover window, §5.9).
             calls.append(ToolCall("pick_part", {"target": {"box_2d": item["box_2d"]}, "label": item["id"]}))
         return calls
+    if top["kind"] == "HOLD_BOARD":
+        return calls  # its steps are code steps in the orchestrator
     # CUSTOM and anything else the rules can't do.
     calls.append(ToolCall("say", {"text": "I can't do that one without the model."}))
     calls.append(ToolCall("complete_task", {"frame_id": top["id"], "outcome": "failed", "note": "not supported by the rules"}))

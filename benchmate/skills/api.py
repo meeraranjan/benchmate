@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
+from skills import board as board_skill
 from skills.arm import DEFAULT_SPEED, Arm
 from skills.calibration import Calibration
 from skills.deliver import SURVEY_TILT, SURVEY_X, SURVEY_Z, deliver_part
@@ -54,13 +55,19 @@ def _part(pick: PickResult, scene: SceneMap) -> dict | None:
 
 
 class BenchMate:
-    def __init__(self, arm: Arm, calibration: Calibration | None, scene: SceneMap, *, log=print) -> None:
+    def __init__(
+        self, arm: Arm, calibration: Calibration | None, scene: SceneMap, *, log=print,
+        board: board_skill.BoardConfig | None = None,
+    ) -> None:
         self.arm = arm
         self.calibration = calibration
         self.scene = scene
         self.log = log
         self.held: PickResult | None = None  # the current grasp, while holding
         self.held_label: str | None = None
+        # HOLD_BOARD (skills/board.py): where to hold the board up; config/board.json or the defaults.
+        self.board = board or board_skill.BoardConfig()
+        self.board_held = False  # the person handed the board over and the jaws are on it
 
     @classmethod
     @asynccontextmanager
@@ -85,9 +92,11 @@ class BenchMate:
         calibration = None
         if wrist.exists() or not isinstance(scene, CalibratedScene):
             calibration = Calibration.load(wrist)
+        board_file = config / f"{prefix}board.json"
+        board = board_skill.BoardConfig.load(board_file) if board_file.exists() else None
         camera = "sim_wrist" if sim else "wrist"
         async with Arm.connect("benchmate", wrist_camera=camera, speed=speed) as arm:
-            yield cls(arm, calibration, scene, log=log)
+            yield cls(arm, calibration, scene, log=log, board=board)
 
     @property
     def holding(self) -> bool:
@@ -289,12 +298,38 @@ class BenchMate:
     def bins(self) -> list[str]:
         return [b.name for b in self.scene.bins]
 
+    async def reach_for_board(self, angle_deg: float | None = None) -> SkillResult:
+        """HOLD_BOARD step 1: reach out to the hold spot, fingers set for `angle_deg` from the table
+        (the nearest reachable angle), jaws wide open for the person to slide the board in."""
+        if self.held:
+            return self._result(False, "already holding a part")
+        angle = self.board.default_angle if angle_deg is None else float(angle_deg)
+        achieved, why = await board_skill.reach_out(self.arm, self.board, angle)
+        if achieved is None:
+            return SkillResult(False, classify(why), why)
+        self.log(f"board: ready at {achieved:.0f} deg from the table (asked {angle:.0f})")
+        return SkillResult(True, "ok", f"ready for the board at {round(achieved)} degrees",
+                           extra={"angle_deg": round(achieved)})
+
+    async def grab_board(self) -> SkillResult:
+        """HOLD_BOARD step 2: close on the board's edge, then hold it still in the air."""
+        if not await board_skill.grab(self.arm):
+            return SkillResult(False, "grasp_failed", "jaws closed on nothing: no board between the fingers")
+        self.board_held = True
+        return SkillResult(True, "ok", "holding the board", "board")
+
+    async def release_board(self) -> SkillResult:
+        """HOLD_BOARD step 3: the person holds the board again; open and pull the fingers back."""
+        await board_skill.let_go(self.arm)
+        self.board_held = False
+        return SkillResult(True, "ok", "let go of the board")
+
     async def state(self) -> dict:
         """Tool pose, gripper, and what the skills believe the gripper holds."""
         pose = await self.arm.pose()
         return {
             "tool_mm": [round(pose.x * 1000), round(pose.y * 1000), round(pose.z * 1000)],
             "gripper_opening": None if pose.opening is None else round(pose.opening, 2),
-            "holding": self.held_label if self.held else None,
+            "holding": self.held_label if self.held else ("board" if self.board_held else None),
             "bins": self.bins(),
         }

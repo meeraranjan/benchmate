@@ -102,6 +102,7 @@ Paths are relative to the workspace root. Code lives in `benchmate/`; run comman
 | `benchmate/app/planner.py` | new: Gemini 4 Carbon turns, app tools, `detect_items()` | W3 |
 | `benchmate/app/task_stack.py` | new: Stream A | W3 |
 | `benchmate/app/standins.py` | stand-ins used only while W1/W2 pieces are missing (§5.15) | W3 |
+| `benchmate/skills/board.py` | HOLD_BOARD: reach out, grab the board the person hands over, hold it at an angle, let go (§5.16) | W3 wrote it, with the user's OK; W1 owns `skills/` |
 | `benchmate/app/console.py` | `--console`: a terminal stand-in for the HUD (prints events, takes typed commands) | W3 |
 | `benchmate/app/world_state.py` | new: Stream B inventory and reconcile | W2 |
 | `benchmate/app/safety.py` | moving-bubble hand gate (arm capsule vs hand circles), fixed `arm_zone` fallback, annotated frame | W2 |
@@ -585,8 +586,9 @@ falls back to a fixed zone only when it doesn't know where the arm is.
     person's hand is still out next to the arm) until the delivery task ends or any other skill starts. Any
     `deliver_to_hand` with a target is split in code into `pick_part` then the hand-over, and the
     model isn't given `deliver_to_hand` at all.
-  - HOLD_BOARD: True only while the arm holds the board still and the frame is `waiting_user`.
-    False while the arm grasps the board, and again before it sets it down.
+  - HOLD_BOARD: True only while the arm is still at the person: from when it has reached out (the
+    person brings the board to its fingers), through holding the board, until it has let go. False
+    while it reaches out and while it parks afterwards (§5.16).
 - **Names:** `SafetyState.hand_in_zone` and `POST /debug/hand {"in_zone": ...}` keep their names
   from §5.4 and §5.11; they now mean "a hand is too near the arm".
 - **Budget:** trip to `stop()` sent in under 300 ms.
@@ -741,7 +743,7 @@ response = await client.aio.models.generate_content(model=settings["model"], con
 | `ask_user` | `question`, `choices` (string[]) | opens a question, phase `AWAITING_USER`; no more turns until answered |
 | `say` | `text` | robot `chat` event (short, plain) |
 | `update_item` | `id`, `status`, `reason` | `world.set_status` (corrections only) |
-| `hold_board` (P2) | `tilt_deg` | W1 skill |
+| HOLD_BOARD | `push_task` with `args.tilt_deg` | the board's angle from the table; the hand-over, holding and letting go are code steps (§5.16), no model calls |
 
 **Turn rules** (enforced in code, not just the prompt):
 
@@ -887,9 +889,9 @@ logs `stand-in: ...` at startup when it can't:
   `world.needs_reconcile = True`.
 - `set_handover(True)` when a `deliver_to_hand` starts (always with the part already held). It stays
   True across retries of that delivery, and goes False when the DELIVER_PART frame ends (done,
-  failed or cancelled) or any other skill starts. For HOLD_BOARD: True once `hold_board` succeeds and
-  the frame waits, False on "done" before `set_down`, on cancel and on reset. Never during a pick, a
-  place, `hold_board` or `set_down` (tested in `tests/test_orchestrator.py`).
+  failed or cancelled) or any other skill starts. For HOLD_BOARD: True from when the arm has reached
+  out until `release_board` returns (§5.16), and on cancel or reset it goes False. Never while the arm
+  travels: never during a pick, a place, `reach_for_board` or the park afterwards (tested).
 - `run()` is started by `main.py` next to the orchestrator; `latest_jpeg()` is the `/video` frame.
 - **Threading:** call `world.annotate(frame)` on the event loop, not inside `asyncio.to_thread`. The
   inventory changes on the loop, and reading it from a worker thread raised "dictionary changed size
@@ -955,6 +957,39 @@ while an interrupt is on top still counts toward SORT_KIT `done`.
 - In the sim, a full sort of 2 parts made 0 model calls with `fake`. With `gemini`, a full mock sort of
   5 parts with one "pass me the screwdriver" interrupt made 8 calls for $0.041 (turns 2.8–5.4 s): about
   1 call per part, plus 2 at turn 0, 1 per request and 1 per reconcile.
+
+### 5.16 HOLD_BOARD: the arm holds a circuit board in the air (W3, as built)
+
+The person holds the board up within the arm's reach; the arm takes it from the other side and
+holds it still, at the angle asked for, while they work on it. Everything is a code step; Gemini
+only turns the words into `push_task(HOLD_BOARD, {"tilt_deg": angle})`.
+
+| Stage (`frame.cursor.stage`) | The arm | The person / robot says | Safety gate |
+|---|---|---|---|
+| `reaching` | `reach_for_board(angle)`: to the hold spot, fingers set for the angle, jaws wide open | "Hold the board up near me, and keep your hand back while I reach out." | **on** (it moves) |
+| `offered` | still | Question: "Slide the board's edge between my fingers, then say ready." [ready, never mind] | off |
+| (answer) | `grab_board()`: close on the edge | if the jaws find nothing: "I don't feel the board…" and asks again | off |
+| `holding` (`waiting_user`) | holds the board still | "Got it. Holding it at 45 degrees, you can let go. Say done when you're finished." | off |
+| `returning` (`waiting_user`) | still | after "done": "Hold the board, then say let go." | off |
+| `releasing` | `release_board()`: open, pull the fingers back 4 cm | after "let go" / "done" / Resume: "Letting go." | off |
+| `parking` | `park_arm` | "Back to sorting." The frame ends and SORT_KIT resumes. | **on** |
+
+- **Never dropped:** the board is let go of only after the person says they hold it ("let go").
+  "never mind" while it's held goes to `returning`, not to a drop; before the grab it cancels.
+- **The angle:** the SO-101 is 5-axis, so its fingers only tip outward, away from the base, and a
+  board gripped by its edge hangs along the fingers. The board's angle from the table is
+  `acos(|cos(jaw_yaw − arm_direction)| · sin(tilt))`, and `skills/board.py choose_hold` picks the
+  reachable pose closest to the angle asked for. In the sim, the arm's *measured* pose gave 46.5°,
+  31.1° and 61.1° for 45°, 30° and 60° (`tests/sim_board.py`).
+- **Did it grab?** The jaws stopping on the edge (`jaw_blocked`). Closing on nothing is not blocked
+  (sim-checked), so a missed hand-over is caught and asked again. A 1–3 mm board is too thin to tell
+  from the opening.
+- **Skills:** `BenchMate.reach_for_board(angle_deg)`, `grab_board()`, `release_board()` and
+  `board_held`, the same on `MockBenchMate`. The hold spot defaults to (200, −170, 150) mm, on the
+  person's side; override it with `config/board.json` `{"hold_mm": [x, y, z], "default_angle_deg": 45}`.
+- **Not tested yet:** a real grab (it needs a person holding a board: §8.1 step 6b), and how firmly
+  the real jaws hold a 1.6 mm edge. Pressing hard on the board can push the arm; it's for light work.
+  `/reset` while the board is held leaves it in the jaws: say "done", then "let go" first.
 
 ---
 
@@ -1023,7 +1058,7 @@ import, so do it first. "Done when" is the acceptance check.
 | P0 | Real place and deliver | 5/5 into bins; 3/5 into a flat open hand |
 | P1 | `revision()` from the RUA arm state | the HUD shows a changing `RUA REV` |
 | P1 | Trial log in `data/runs.jsonl` per skill call: tool, ms, code | |
-| P2 | `hold_board(tilt_deg)` skill plus tool declaration: the board is propped on a block so its edge is graspable; grasp the edge, lift, tilt, hold; `set_down()` on done | holds 20 s without slipping |
+| P2 | HOLD_BOARD (done by W3 in `skills/board.py`, §5.16): tune on the real arm. The jaws must grip a 1.6 mm board's edge firmly; `config/board.json` sets the hold spot if the default isn't comfortable | holds a perfboard 20 s while someone works on it |
 
 **Test without others:** `tests/test_mock_robot.py`, `tests/sim_*.py`.
 
@@ -1156,6 +1191,7 @@ Run everything from `benchmate/`, and keep a log of each run:
 | 4 | During the next move, type `/estop`, then `continue` | The command returns only once the arm has stopped; phase `ESTOPPED`, then sorting resumes. |
 | 5 | `/quit`. Three parts (motor, wheel, screwdriver). Restart with `--planner gemini` and `agree` | Gemini picks each part with sensible targets; every part ends in its bin; cost lines ≈ $0.006 per turn. |
 | 6 | `/reset`, `agree`. After the first part, type `pass me the screwdriver`, then hold a flat, open hand still near the arm, ≤ 5 cm above the table | `DELIVER_PART(tool)` is pushed, and the screwdriver lands in your hand (or you're asked to open your hand: `no_hand`, and the arm keeps holding it). Then `SORT_KIT` resumes at the same count. |
+| 6b | Optional: "hold my board at 45 degrees", slide a perfboard's edge into the fingers, "ready"; work on it for 20 s; "done", hold it, "let go" | The board stays put at about 45°; it is only let go of after "let go" |
 | 7 | Once only: the §9 demo, without the hand-gate step | It runs start to finish. Note the total time per part for the video cut. |
 
 **If something goes wrong:** type `stop`, then `/state`, and save the log. A wrong pick target means
@@ -1181,7 +1217,9 @@ working at the far side of the bench does **not** trip it, and that in step 6 a 
    `taken_by_human`, and the total drops.
 4. "Pass me a yellow motor." `DELIVER_PART(motor)` pushes over `SORT_KIT (2/4)` (dimmed). The arm
    puts a motor in the open hand → pop → sorting resumes at the same item.
-5. Optional: "hold my board at 45 degrees" … "done".
+5. Optional: "hold my board at 45 degrees": the arm reaches out, the person slides the board's edge
+   into its fingers and says "ready"; it holds the board in the air while they work; "done", then
+   "let go" (§5.16).
 6. Someone says "stop" mid-move: the arm halts instantly. "Continue": it resumes.
 7. End: everything sorted, metrics on screen.
 

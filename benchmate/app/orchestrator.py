@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import math
+import re
 import time
 import traceback
 from collections import deque
@@ -50,8 +51,9 @@ from skills.results import CODES
 
 ACTIVE = (Phase.SORTING, Phase.ASSISTING)
 VERBS = {"pick_part": "pick up", "place_in_bin": "put away", "deliver_to_hand": "hand over",
-         "park_arm": "park", "hold_board": "hold the board", "set_down": "set down the board"}
+         "park_arm": "park", "reach_for_board": "reach out for", "grab_board": "grab", "release_board": "let go of"}
 PUSHABLE = ("DELIVER_PART", "HOLD_BOARD", "CUSTOM")
+BOARD_SKILLS = ("reach_for_board", "grab_board", "release_board")  # HOLD_BOARD's steps (skills/board.py)
 MAX_NO_PROGRESS_TURNS = 4
 MAX_INTERRUPTED_STREAK = 3  # interrupted results in a row before one counts as a failed attempt
 REPEAT_WINDOW_S = 8.0  # the robot never says the same sentence twice within this
@@ -501,20 +503,77 @@ class Orchestrator:
                 return ToolCall("place_in_bin", {"bin": self.kind_to_bin[held_kind]})  # clear the gripper first
             return None
         if frame.kind == "HOLD_BOARD":
-            if frame.cursor.get("releasing"):
-                if hasattr(self.bench, "set_down"):
-                    return ToolCall("set_down", {})
-                self.safety.set_handover(False)
-                self._pop("done")
-                return None
-            if not hasattr(self.bench, "hold_board"):
-                self._say("I can't hold boards yet.")
-                self._pop("failed")
-                return None
-            if held_kind:
-                return ToolCall("place_in_bin", {"bin": self.kind_to_bin[held_kind]})
-            return ToolCall("hold_board", {"tilt_deg": frame.args.get("tilt_deg", 45)})
+            return self._board_step(frame, held_kind)
         return None
+
+    # ==== HOLD_BOARD: the person hands the board over, the arm holds it in the air =========
+    #
+    # Stages (frame.cursor["stage"]), each a code step, no model calls:
+    #   None/"reaching" -> reach_for_board: the arm reaches out, jaws open (safety gate ON, it moves)
+    #   "offered"       -> asks "slide the board in, say ready"; the gate is OFF from here on (the
+    #                      person's hand is at the fingers); the answer -> grab_board
+    #   "holding"       -> waiting_user: the arm holds the board still while the person works
+    #   "returning"     -> after "done": "hold the board, then say let go" (still waiting_user)
+    #   "releasing"     -> after "let go": release_board, then the gate is ON again
+    #   "parking"       -> park_arm, then the frame is done and sorting resumes
+    # The board is never let go of unless the person said they are holding it.
+
+    def _board_step(self, frame: TaskFrame, held_kind: str | None) -> ToolCall | None:
+        stage = frame.cursor.get("stage")
+        if not hasattr(self.bench, "reach_for_board"):
+            self._say("I can't hold boards yet.")
+            self._pop("failed")
+            return None
+        if stage in (None, "reaching"):
+            if held_kind:
+                return ToolCall("place_in_bin", {"bin": self.kind_to_bin[held_kind]})  # empty jaws first
+            if stage is None:
+                frame.cursor["stage"] = "reaching"
+                self.stack.update(frame)
+                self._say("Hold the board up near me, and keep your hand back while I reach out.")
+            return ToolCall("reach_for_board", {"tilt_deg": frame.args.get("tilt_deg", 45)})
+        if stage == "offered" and self.question is None:
+            return ToolCall("grab_board", {})
+        if stage == "releasing":
+            return ToolCall("release_board", {})
+        if stage == "parking":
+            return ToolCall("park_arm", {})
+        return None
+
+    def _board_result(self, frame: TaskFrame, name: str, result: dict, interrupted: bool) -> None:
+        ok = bool(result.get("success"))
+        if name == "reach_for_board":
+            if ok:
+                angle = re.search(r"(\d+) degrees", result.get("message", ""))
+                frame.cursor.update(stage="offered", angle=int(angle.group(1)) if angle else None)
+                self.stack.update(frame)
+                self.safety.set_handover(True)  # the arm is still; the person brings the board to it
+                self._open_question("Slide the board's edge between my fingers, then say ready.",
+                                    ["ready", "never mind"], {"board": True})
+            elif interrupted and self._interrupted_streak < MAX_INTERRUPTED_STREAK:
+                self._interrupted_streak += 1  # stopped by a hand or a pause: reach out again
+            else:
+                why = CODES.get(result.get("code", "error"), "it failed")
+                self._open_question(f"I couldn't reach out for the board: {why}. What should I do?",
+                                    ["try again", "never mind"], {"board": True})
+        elif name == "grab_board":
+            if ok:
+                frame.cursor["stage"] = "holding"
+                frame.status = "waiting_user"
+                self.stack.update(frame)
+                angle = frame.cursor.get("angle")
+                self._say(f"Got it. Holding it{f' at {angle} degrees' if angle else ''}, you can let go. "
+                          "Say done when you're finished.")
+            else:
+                self._open_question("I don't feel the board between my fingers. Slide its edge in, then say ready.",
+                                    ["ready", "never mind"], {"board": True})
+        elif name == "release_board":
+            self.safety.set_handover(False)  # fingers are off the board: hand checks on before the arm moves
+            frame.cursor["stage"] = "parking"
+            self.stack.update(frame)
+        elif name == "park_arm":
+            self._pop("done")
+            self._say("Back to sorting.")
 
     # ==== the one way a skill runs =========================================================
 
@@ -531,7 +590,7 @@ class Orchestrator:
         start = time.monotonic()
         # The gate skips every hand check while handover is on (§5.9), so keep it to the hand-over
         # itself: deliver_to_hand always runs with the part already held (see _split_delivery).
-        # HOLD_BOARD turns it on only while the arm holds still and waits (see _after_result).
+        # HOLD_BOARD turns it on only while the arm is still at the person (see _board_result).
         handover = name == "deliver_to_hand"
         async with self.bench_lock:
             self._skill_running = name
@@ -570,10 +629,10 @@ class Orchestrator:
         return result
 
     async def _call_tool(self, name: str, args: dict) -> dict:
-        if name == "hold_board":
-            return (await self.bench.hold_board(args.get("tilt_deg", 45))).to_agent()
-        if name == "set_down":
-            return (await self.bench.set_down()).to_agent()
+        if name == "reach_for_board":
+            return (await self.bench.reach_for_board(args.get("tilt_deg", 45))).to_agent()
+        if name in BOARD_SKILLS:
+            return (await getattr(self.bench, name)()).to_agent()
         return await skill_tools.call(self.bench, name, args)
 
     def _verified(self, name: str, args: dict, result: dict, held_before: str | None) -> bool:
@@ -591,6 +650,9 @@ class Orchestrator:
                       held_before: str | None) -> None:
         if frame is None or self.stack.find(frame.id) is None:
             return  # the frame went away meanwhile (reset, cancel)
+        if frame.kind == "HOLD_BOARD" and (name in BOARD_SKILLS or (name == "park_arm" and frame.cursor.get("stage") == "parking")):
+            self._board_result(frame, name, result, interrupted)
+            return
         if self._verified(name, args, result, held_before):
             self._interrupted_streak = 0
             frame.attempts = 0
@@ -610,14 +672,6 @@ class Orchestrator:
                 self._pop("done")
                 self._say("Here you go.")
                 self._recount()
-                return
-            elif frame.kind == "HOLD_BOARD" and name == "hold_board":
-                frame.status = "waiting_user"
-                self.safety.set_handover(True)  # the arm holds still; the person works right next to it
-                self._say("Holding it. Say done when you're finished.")
-            elif frame.kind == "HOLD_BOARD" and name == "set_down":
-                self.safety.set_handover(False)
-                self._pop("done")
                 return
             self.stack.update(frame)
             self._recount()
@@ -645,11 +699,13 @@ class Orchestrator:
             return  # the next turn retries once
         label = args.get("label") or result.get("holding") or "that part"
         why = CODES.get(result.get("code", "error"), "it failed")
+        text = None
         if result.get("code") == "no_hand" and result.get("holding"):
             choices = ["ready, my hand is open", "put it in the bin"]
         else:
             choices = ["try again", "skip this part"]
-        self._open_question(f"I couldn't {VERBS.get(name, name)} {label}: {why}. What should I do?", choices, {"item": args.get("label")})
+        text = text or f"I couldn't {VERBS.get(name, name)} {label}: {why}. What should I do?"
+        self._open_question(text, choices, {"item": args.get("label")})
 
     # ==== commands (§5.7): code only ========================================================
 
@@ -720,11 +776,15 @@ class Orchestrator:
             self._say("Nothing to finish.")
             return
         if top.kind == "HOLD_BOARD":
-            self.safety.set_handover(False)  # the arm is about to move: hand checks back on
-            top.status = "active"
-            top.cursor["releasing"] = True
+            if top.cursor.get("stage") == "holding":
+                top.cursor["stage"] = "returning"  # never let go before the person holds it again
+                self.stack.update(top)
+                self._say("Hold the board, then say let go.")
+                return
+            top.status = "active"  # "returning": they have it, so "let go" / "done" / Resume releases
+            top.cursor["stage"] = "releasing"
             self.stack.update(top)
-            self._say("Setting it down.")
+            self._say("Letting go.")
         else:
             self._pop("done")
         self._poke()
@@ -737,6 +797,14 @@ class Orchestrator:
             self._say("Nothing to cancel.")
             return
         if frame.kind == "HOLD_BOARD":
+            if getattr(self.bench, "board_held", False) or frame.cursor.get("stage") in ("holding", "returning", "releasing"):
+                if frame.cursor.get("stage") in ("returning", "releasing"):
+                    return  # already on the way back to the person
+                frame.cursor["stage"] = "returning"  # it's in the jaws: hand it back, don't drop it
+                frame.status = "waiting_user"
+                self.stack.update(frame)
+                self._say("Hold the board, then say let go.")
+                return
             self.safety.set_handover(False)
         self._pop("cancelled")
         self._say(f"Cancelled {frame.label()}.")
@@ -828,6 +896,9 @@ class Orchestrator:
             return
         if (question.get("context") or {}).get("kind") == "detect":
             self._resolve_detect_question(text)
+            return
+        if (question.get("context") or {}).get("board"):
+            self._poke()  # "ready" / "try again": the HOLD_BOARD stage takes the next step
             return
         top = self.stack.top()
         if top is not None and top.attempts:
@@ -992,7 +1063,7 @@ class Orchestrator:
             "contract": dict(self.contract),
             "task_stack": [f.to_dict() for f in self.stack.frames()],
             "inventory": [i.to_dict() for i in self.world.items()],
-            "holding": self._holding(),
+            "holding": self._holding() or ("board" if getattr(self.bench, "board_held", False) else None),
             "question": {k: self.question[k] for k in ("id", "text", "choices")} if self.question else None,
             "metrics": {
                 "parts_sorted": self.metrics["parts_sorted"],

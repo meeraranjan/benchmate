@@ -75,6 +75,7 @@ class MockBenchMate:
         self.held: MockItem | None = None
         self.held_label: str | None = None
         self.stopped = False
+        self.board_held = False  # HOLD_BOARD: the person handed the board over; the jaws are on it
 
     @classmethod
     @asynccontextmanager
@@ -173,6 +174,26 @@ class MockBenchMate:
         await self._work("park")
         return self._result(True, "parked above the table")
 
+    async def reach_for_board(self, angle_deg: float | None = None) -> SkillResult:
+        """Same as BenchMate.reach_for_board: reach out with open jaws for the person's board."""
+        if self.held:
+            return self._result(False, "already holding a part")
+        if not await self._work("reach out for the board"):
+            return SkillResult(False, "unreachable", "cannot reach the spot to hold the board")
+        angle = round(45 if angle_deg is None else min(70, max(25, float(angle_deg))))
+        return SkillResult(True, "ok", f"ready for the board at {angle} degrees", extra={"angle_deg": angle})
+
+    async def grab_board(self) -> SkillResult:
+        if not await self._work("grab the board"):
+            return SkillResult(False, "grasp_failed", "jaws closed on nothing: no board between the fingers")
+        self.board_held = True
+        return SkillResult(True, "ok", "holding the board", "board")
+
+    async def release_board(self) -> SkillResult:
+        await self._work("let go of the board")
+        self.board_held = False
+        return SkillResult(True, "ok", "let go of the board")
+
     async def survey(self) -> SkillResult:
         await self._work("survey")
         return self._result(True, "looking over the table")
@@ -209,7 +230,7 @@ class MockBenchMate:
     async def state(self) -> dict:
         return {
             "tool_mm": [190, 0, 75],
-            "gripper_opening": 0.1 if self.held else 0.6,
-            "holding": self.held_label if self.held else None,
+            "gripper_opening": 0.1 if self.held or self.board_held else 0.6,
+            "holding": self.held_label if self.held else ("board" if self.board_held else None),
             "bins": self.bins(),
         }

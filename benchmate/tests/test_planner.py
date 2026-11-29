@@ -232,3 +232,11 @@ async def test_propose_contract_falls_back_on_error(tmp_path):
     planner, _ = gemini(tmp_path, [RuntimeError("down")])
     contract = await planner.propose_contract(None, [], "I'm wiring on the right")
     assert contract["agreed"] is False and contract["robot_scope"] and contract["hooks"]
+
+
+async def test_contract_hooks_come_from_code_not_the_model(tmp_path):
+    from app.planner import HOOKS
+
+    planner, _ = gemini(tmp_path, [json_response({"robot_scope": "Sort parts.", "human_scope": "Build", "hooks": ["juggle"]})])
+    contract = await planner.propose_contract(None, [], "")
+    assert contract["hooks"] == list(HOOKS) and contract["robot_scope"] == "Sort parts."

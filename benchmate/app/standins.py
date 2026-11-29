@@ -170,7 +170,7 @@ class SimpleWorld:
 
     def annotate(self, frame_bgr: np.ndarray) -> None:
         h, w = frame_bgr.shape[:2]
-        for item in self._items.values():
+        for item in list(self._items.values()):
             if not item.box_2d or item.status != "unsorted":
                 continue
             y0, x0, y1, x1 = item.box_2d
@@ -229,21 +229,27 @@ class NullSafety:
         warned = False
         while True:
             try:
-                frame = await self.bench.scene_frame()
-                self._jpeg = await asyncio.to_thread(self._annotated, frame)
+                frame = self._annotate(await self.bench.scene_frame())  # on the loop: reads the inventory
+                self._jpeg = await asyncio.to_thread(self._encode, frame)  # in a thread: CPU only
             except Exception as error:  # never raises (§5.12)
                 if not warned:
                     warned = True
                     self.bus.publish(EventType.LOG, "safety", {"level": "warn", "text": f"scene frame: {error}"})
             await asyncio.sleep(1 / self.fps)
 
-    def _annotated(self, frame: np.ndarray) -> bytes:
+    def _annotate(self, frame: np.ndarray) -> np.ndarray:
+        """Draw the inventory and gate badge. Runs on the event loop: the inventory changes there,
+        so reading it from a worker thread races ("dictionary changed size during iteration")."""
         frame = frame.copy()
         if hasattr(self.world, "annotate"):
             self.world.annotate(frame)
         colour = (0, 0, 255) if not self.state.motion_allowed else (0, 200, 0)
         label = "HAND - HELD" if self.state.hand_in_zone else ("HELD" if not self.state.motion_allowed else "CLEAR")
         cv2.putText(frame, label, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, colour, 2)
+        return frame
+
+    @staticmethod
+    def _encode(frame: np.ndarray) -> bytes:
         ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
         return jpeg.tobytes() if ok else b""
 

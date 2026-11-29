@@ -205,3 +205,21 @@ async def test_stop_words_pause(tmp_path, text):
     async with running(tmp_path) as s:
         await s.orchestrator.on_command(text, "text")
         assert s.orchestrator.phase == Phase.PAUSED and s.bench.motion_held
+
+
+async def test_message_arriving_while_the_turn_is_built_is_not_dropped(tmp_path):
+    settings = load_settings()
+    async with session(settings, "mock", "fake", data_dir=tmp_path, delay=0.0) as s:
+        o = s.orchestrator
+        o.phase = Phase.SORTING
+        build = o._context
+
+        async def slow_context():
+            ctx = await build()
+            o.inbox.append({"text": "pass me a wheel", "source": "voice"})  # arrives during the await
+            return ctx
+
+        o._context = slow_context
+        o.inbox.append({"text": "pass me a motor", "source": "text"})
+        await o._planner_turn()
+        assert [m["text"] for m in o.inbox] == ["pass me a wheel"]  # seen-by-planner one consumed, late one kept

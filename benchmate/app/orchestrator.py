@@ -165,8 +165,8 @@ class Orchestrator:
         self.contract["agreed"] = False
         self.bus.publish(EventType.CONTRACT, "orchestrator", dict(self.contract))
         listing = ", ".join(i.id for i in items) or "no parts"
-        self._say(f"I see {listing}. Proposed split. Me: {self.contract['robot_scope']}. "
-                  f"You: {self.contract['human_scope']}. Press Agree & Start when ready.")
+        me, you = (str(self.contract[k]).strip().rstrip(".") for k in ("robot_scope", "human_scope"))
+        self._say(f"I see {listing}. Proposed split. Me: {me}. You: {you}. Press Agree & Start when ready.")
 
     def _agree(self) -> None:
         if self.phase != Phase.NEGOTIATING:
@@ -205,7 +205,7 @@ class Orchestrator:
 
     async def _planner_turn(self) -> None:
         ctx = await self._context()
-        given = list(self.inbox)
+        given = list(ctx.inbox)  # exactly what the planner sees; later messages wait for the next turn
         self._dirty = False
         try:
             calls = await self.planner.turn(ctx)

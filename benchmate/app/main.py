@@ -4,6 +4,7 @@
     uv run python -m app.main --mode mock --planner gemini    # real Gemini turns (costs credit)
     uv run python -m app.main --mode sim  --planner hybrid    # MuJoCo; Gemini only for detection
     uv run python -m app.main --mode real --planner gemini
+    uv run python -m app.main --mode mock --console           # type commands in the terminal
 
 Other streams' modules are used when present and replaced by app/standins.py when not:
 app.world_state.WorldState (W2), app.safety.SafetyGate (W2), app.hud.create_app/Bridge (W4),
@@ -143,19 +144,27 @@ def make_server(s: Session, settings: dict, mode: str, port: int | None):
 
 
 async def amain(mode: str, planner_kind: str, *, port: int | None, no_hud: bool, failure_rate: float,
-                delay: float, seed: int | None) -> None:
+                delay: float, seed: int | None, console: bool = False, verbose: bool = False) -> None:
     settings = load_settings()
     async with session(settings, mode, planner_kind, failure_rate=failure_rate, delay=delay, seed=seed) as s:
         server = None if no_hud else make_server(s, settings, mode, port)
         print(f"BenchMate: mode={mode} planner={planner_kind}")
         for what in s.fallbacks:
             print(f"  stand-in: {what}")
-        if server is None:
-            print("  no HUD (app/hud.py missing or --no-hud): the loop runs, but nothing can send commands")
+        if server is None and not console:
+            print("  no HUD (app/hud.py missing or --no-hud): the loop runs, but nothing can send commands."
+                  " Add --console to type them here.")
+        elif server is None:
+            print("  no HUD (app/hud.py missing or --no-hud): using the console")
         else:
             print(f"  HUD on http://{server.config.host}:{server.config.port}")
-        tasks = [asyncio.create_task(s.safety.run(), name="safety"),
-                 asyncio.create_task(s.orchestrator.run(), name="orchestrator")]
+        tasks = []
+        if console:
+            from app.console import Console
+
+            tasks.append(asyncio.create_task(Console(s, mode, verbose=verbose).run(), name="console"))
+        tasks += [asyncio.create_task(s.safety.run(), name="safety"),
+                  asyncio.create_task(s.orchestrator.run(), name="orchestrator")]
         if server is not None:
             tasks.append(asyncio.create_task(server.serve(), name="hud"))
         try:
@@ -182,6 +191,8 @@ def main(
     failure_rate: float = 0.0,
     delay: float = 1.0,
     seed: int | None = None,
+    console: bool = False,
+    verbose: bool = False,
 ) -> None:
     """
     Parameters
@@ -193,6 +204,8 @@ def main(
     failure_rate: mock only: chance that a skill fails
     delay: mock only: seconds each skill takes
     seed: mock only: random seed
+    console: print what happens and take typed commands in this terminal (/help for the list)
+    verbose: console: also print info logs from the skills and the orchestrator
     """
     from dotenv import load_dotenv
 
@@ -206,7 +219,8 @@ def main(
         sys.exit("GEMINI_API_KEY is not set: add it to benchmate/.env, or use --planner fake")
     os.chdir(ROOT)
     try:
-        asyncio.run(amain(mode, planner, port=port, no_hud=no_hud, failure_rate=failure_rate, delay=delay, seed=seed))
+        asyncio.run(amain(mode, planner, port=port, no_hud=no_hud, failure_rate=failure_rate, delay=delay, seed=seed,
+                          console=console, verbose=verbose))
     except KeyboardInterrupt:
         pass
 

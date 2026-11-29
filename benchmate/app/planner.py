@@ -316,6 +316,9 @@ class Budget:
 
 # ---- rules (no model) ---------------------------------------------------------------------
 
+# What the person can say to interrupt. Fixed in code: only things BenchMate really handles.
+HOOKS = ("pass me <part>", "hold my board", "stop", "continue")
+
 KIND_WORDS = {"motor": "motor", "wheel": "wheel", "tool": "tool", "screwdriver": "tool", "driver": "tool"}
 
 
@@ -341,7 +344,7 @@ def default_contract(items: list[InventoryItem], goal: str = "") -> dict:
         "agreed": False,
         "robot_scope": f"Sort {parts} into the motors, wheels and tools bins",
         "human_scope": human,
-        "hooks": ["pass me <part>", "hold my board", "stop"],
+        "hooks": list(HOOKS),
     }
 
 
@@ -460,12 +463,8 @@ DETECT_SCHEMA = {
 }
 CONTRACT_SCHEMA = {
     "type": "object",
-    "properties": {
-        "robot_scope": {"type": "string"},
-        "human_scope": {"type": "string"},
-        "hooks": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": ["robot_scope", "human_scope", "hooks"],
+    "properties": {"robot_scope": {"type": "string"}, "human_scope": {"type": "string"}},
+    "required": ["robot_scope", "human_scope"],
 }
 
 
@@ -564,14 +563,13 @@ class Planner:
         prompt = (
             f"Parts on the table: {listing}. The person said: {json.dumps(user_goal or 'nothing yet')}.\n"
             "Propose a work split for a robot arm that sorts parts into the motors, wheels and tools bins "
-            "while the person builds. robot_scope and human_scope: one short line each. hooks: the short "
-            "things the person can say to interrupt, e.g. 'pass me <part>', 'hold my board', 'stop'."
+            "while the person builds. robot_scope and human_scope: one short line each, no trailing period."
         )
         try:
             response = await self._generate("propose_contract", [self.types.Part.from_text(text=prompt)], self._json_config(CONTRACT_SCHEMA))
             data = json.loads(response.text or "{}")
-            return {"agreed": False, "robot_scope": str(data["robot_scope"]), "human_scope": str(data["human_scope"]),
-                    "hooks": [str(h) for h in data.get("hooks", [])][:5]}
+            return {"agreed": False, "robot_scope": str(data["robot_scope"]).strip(),
+                    "human_scope": str(data["human_scope"]).strip(), "hooks": list(HOOKS)}
         except (PlannerError, ValueError, KeyError, TypeError) as error:
             self._log("warn", f"propose_contract fell back to the default: {error}")
             return default_contract(items, user_goal)

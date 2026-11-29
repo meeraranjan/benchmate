@@ -99,6 +99,7 @@ Paths are relative to the workspace root. Code lives in `benchmate/`; run comman
 | `benchmate/app/planner.py` | new: Gemini 4 Carbon turns, app tools, `detect_items()` | W3 |
 | `benchmate/app/task_stack.py` | new: Stream A | W3 |
 | `benchmate/app/standins.py` | stand-ins used only while W1/W2 pieces are missing (§5.15) | W3 |
+| `benchmate/app/console.py` | `--console`: a terminal stand-in for the HUD (prints events, takes typed commands) | W3 |
 | `benchmate/app/world_state.py` | new: Stream B inventory and reconcile | W2 |
 | `benchmate/app/safety.py` | new: frame source, MediaPipe hand gate, zone geometry, annotated frame | W2 |
 | `benchmate/config/zones.json` | new: zone polygons in table mm | W2 |
@@ -831,6 +832,9 @@ logs `stand-in: ...` at startup when it can't:
   while the frame is `waiting_user`, and goes False when the board is set down or the frame is
   cancelled.
 - `run()` is started by `main.py` next to the orchestrator; `latest_jpeg()` is the `/video` frame.
+- **Threading:** call `world.annotate(frame)` on the event loop, not inside `asyncio.to_thread`. The
+  inventory changes on the loop, and reading it from a worker thread raised "dictionary changed size
+  during iteration" in the stand-in. Draw on the loop (it's cheap), then encode the JPEG in the thread.
 
 **W4: the HUD**
 - `get_state()` follows §5.10, plus `metrics.est_cost_usd` (estimated Gemini spend this session).
@@ -843,6 +847,8 @@ logs `stand-in: ...` at startup when it can't:
 - Question choice buttons send the choice text through `/command`. Choices avoid control words
   ("try again", "skip this part", "put it in the bin"), so they arrive as answers.
 - `on_debug_hand_fn` is `None` in real mode: never fake a hand on the real arm.
+- `contract.hooks` is fixed in code (`planner.HOOKS`: "pass me <part>", "hold my board", "stop",
+  "continue"), so the card never offers something BenchMate can't do. Gemini only writes the two scope lines.
 
 **Steps decided in code, not by the model** (cheaper and more reliable): placing a just-picked
 SORT_KIT part in `KIND_TO_BIN[kind]` (the fast path, skipped while messages are waiting); for
@@ -860,8 +866,9 @@ while an interrupt is on top still counts toward SORT_KIT `done`.
   and detection is skipped.
 - Also at least `min_interval_s` between calls and at most `max_calls_per_min`. The planner runs
   only when something changed, never on an idle tick. After 3 errors in a row it asks the person.
-- In the sim, a full sort of 2 parts made 0 model calls with `fake`. With `gemini`, expect about
-  1 call per part plus 2 at turn 0 and 1 per reconcile.
+- In the sim, a full sort of 2 parts made 0 model calls with `fake`. With `gemini`, a full mock sort of
+  5 parts with one "pass me the screwdriver" interrupt made 8 calls for $0.041 (turns 2.8–5.4 s): about
+  1 call per part, plus 2 at turn 0, 1 per request and 1 per reconcile.
 
 ---
 
@@ -891,7 +898,12 @@ Then open <http://127.0.0.1:8000>.
 mock's own item list). `gemini` = Gemini plans every turn. `hybrid` = Gemini only for
 `detect_items` and the contract, rules for turns (about 3–5× fewer calls). The fast Stream A
 checks: `uv run pytest tests/test_task_stack.py tests/test_planner.py tests/test_orchestrator.py
-tests/test_main.py`; on the sim: `uv run python tests/sim_orchestrator.py` (no model calls).
+tests/test_main.py tests/test_console.py`; on the sim: `uv run python tests/sim_orchestrator.py` (no model calls).
+
+`--console` (until the HUD exists, or next to it): prints the robot's messages, phases, tasks, skills and
+Gemini cost lines, and takes typed commands exactly as `/command` would (`agree`, `stop`, `continue`,
+`pass me a motor`; a number answers the open question; `/state`, `/estop`, `/resume`, `/reset`,
+`/hand on|off`, `/quit`). Example: `uv run python -m app.main --mode mock --console`.
 
 **Only one process may hold the arm lease.** Stop `app.main` before running
 `tests/sim_*.py` or `scripts/*`.

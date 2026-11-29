@@ -1,2 +1,4 @@
 .claude-migrate/
 .vscode/
+.env
+.DS_Store

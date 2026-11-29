@@ -109,8 +109,8 @@ shows the planner's last turn, the task stack (Stream A) and the inventory (Stre
 | `POST /estop` | 200 | returned only after the arm stopped; 504/500 means **not confirmed** |
 | `POST /reset` | 202 | new task session, runs in the background (409 while one is running) |
 | `GET /state` | | the current state snapshot |
-| `GET /stream` | | SSE: a snapshot, recent history, every bus event, and video as `event: frame` (base64 JPEG, ~10 fps; `?video=0` turns it off) |
-| `GET /video` | | MJPEG camera feed (alias `/video_feed`), the HUD's fallback |
+| `GET /stream` | | SSE: a snapshot, recent history, then every bus event |
+| `GET /video` | | MJPEG camera feed (alias `/video_feed`) |
 | `POST /debug/hand` | 202 | `{"in_zone": bool}`: fake a hand in the zone (mock/sim only) |
 | `GET /docs` | | interactive API docs |
 

@@ -9,11 +9,10 @@ work to the orchestrator through a `Bridge`. It never touches the arm.
     POST /estop        200  returned only after bench.stop() finished
     POST /reset        202  new task session (runs in the background)
     GET  /state             get_state() snapshot
-    GET  /stream            SSE: a snapshot, recent history, then every bus event, plus
-                            named `event: frame` messages (base64 JPEG, VIDEO_FPS);
-                            `?video=0` turns the frames off
-    GET  /video             MJPEG (alias /video_feed), kept as a fallback
-    GET  /camera            the full-window camera page (static/camera.html)
+    GET  /stream            SSE: a snapshot, recent history, then every bus event
+    GET  /video             MJPEG (alias /video_feed)
+    GET  /tts/status        is server-side speech (Kokoro) available, and which voices
+    POST /tts               {"text", "voice"?, "speed"?} -> audio/wav of BenchMate saying it
     POST /debug/hand   202  mock/sim only
 
 Errors always come back as JSON: {"error": "<code>", "detail": ...}.
@@ -22,10 +21,8 @@ Errors always come back as JSON: {"error": "<code>", "detail": ...}.
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import logging
-import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -34,11 +31,12 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.api.schemas import Accepted, CommandIn, CommandOut, DebugHandIn, EstopOut
+from app.api.schemas import Accepted, CommandIn, CommandOut, DebugHandIn, EstopOut, TtsIn
+from app.api.tts import get_engine as get_tts
 from app.contracts import Event, EventBus, EventType
 
 log = logging.getLogger("benchmate.api")
@@ -160,13 +158,6 @@ def create_app(bridge: Bridge, bus: EventBus) -> FastAPI:
             raise api_error(404, "not_found", "static/index.html is missing")
         return FileResponse(page, headers={"Cache-Control": "no-store"})
 
-    @app.get("/camera", include_in_schema=False)
-    async def camera() -> FileResponse:
-        page = STATIC_DIR / "camera.html"
-        if not page.is_file():
-            raise api_error(404, "not_found", "static/camera.html is missing")
-        return FileResponse(page, headers={"Cache-Control": "no-store"})
-
     app.mount("/static", StaticFiles(directory=STATIC_DIR, check_dir=False), name="static")
     app.mount("/data/safety", StaticFiles(directory=SAFETY_DIR, check_dir=False), name="safety")
 
@@ -238,6 +229,23 @@ def create_app(bridge: Bridge, bus: EventBus) -> FastAPI:
             raise api_error(500, "debug_hand_failed", str(exc))
         return Accepted()
 
+    # ---- spoken replies (Kokoro TTS, app/api/tts.py) ---------------------------------------
+
+    @app.get("/tts/status")
+    async def tts_status() -> dict:
+        return await get_tts().status()
+
+    @app.post("/tts")
+    async def tts(body: TtsIn) -> Response:
+        try:
+            audio = await get_tts().synthesize(body.text, body.voice, body.speed)
+        except RuntimeError as exc:
+            raise api_error(503, "tts_unavailable", str(exc))
+        except Exception as exc:
+            publish_error(f"tts failed: {exc!r}")
+            raise api_error(500, "tts_failed", str(exc))
+        return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
     # ---- reads --------------------------------------------------------------------------
 
     @app.get("/state")
@@ -249,38 +257,14 @@ def create_app(bridge: Bridge, bus: EventBus) -> FastAPI:
             raise api_error(503, "state_unavailable", str(exc))
 
     @app.get("/stream")
-    async def stream(request: Request, video: bool = True) -> StreamingResponse:
+    async def stream(request: Request) -> StreamingResponse:
         return StreamingResponse(
-            _sse(request, video),
+            _sse(request),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
         )
 
-    frame_failing = False
-
-    def video_frame() -> str | None:
-        """One `event: frame` SSE message, or None if there is no frame right now.
-
-        Frames are made per connection and never published on the bus, so they don't fill
-        the bus history or the replay, and they carry no `id:` (Last-Event-ID is untouched).
-        """
-        nonlocal frame_failing
-        try:
-            jpeg = bridge.get_frame_fn()
-            frame_failing = False
-        except Exception as exc:
-            if not frame_failing:  # report once per outage, not ten times a second
-                publish_error(f"get_frame failed: {exc!r}")
-            frame_failing = True
-            return None
-        if not jpeg:
-            return None
-        data = {"type": str(EventType.FRAME), "ts": time.time(),
-                "payload": {"jpeg_b64": base64.b64encode(jpeg).decode("ascii")}}
-        return f"event: frame\ndata: {json.dumps(data)}\n\n"
-
-    async def _sse(request: Request, video: bool) -> AsyncIterator[str]:
-        loop = asyncio.get_running_loop()
+    async def _sse(request: Request) -> AsyncIterator[str]:
         events = bus.subscribe()
         pending = asyncio.ensure_future(anext(events))
         await asyncio.sleep(0)  # let the subscription register its queue before we snapshot
@@ -289,28 +273,15 @@ def create_app(bridge: Bridge, bus: EventBus) -> FastAPI:
             yield _sse_frame(snapshot_event())
             for event in bus.recent(SSE_REPLAY, SSE_REPLAY_TYPES):
                 yield _sse_frame(event)  # may repeat a queued event; the page dedupes by id
-            period = 1.0 / VIDEO_FPS
-            next_frame = loop.time()
-            last_sent = loop.time()
             while True:
-                now = loop.time()
-                if video and now >= next_frame:
-                    next_frame = max(next_frame + period, now)
-                    if (msg := video_frame()) is not None:
-                        yield msg
-                        last_sent = now
-                    continue
-                wait = (next_frame - now) if video else SSE_HEARTBEAT_S
-                done, _ = await asyncio.wait({pending}, timeout=wait)
+                done, _ = await asyncio.wait({pending}, timeout=SSE_HEARTBEAT_S)
                 if await request.is_disconnected():
                     break
-                if done:
-                    yield _sse_frame(pending.result())
-                    last_sent = loop.time()
-                    pending = asyncio.ensure_future(anext(events))
-                elif loop.time() - last_sent >= SSE_HEARTBEAT_S:
+                if not done:
                     yield ": ping\n\n"
-                    last_sent = loop.time()
+                    continue
+                yield _sse_frame(pending.result())
+                pending = asyncio.ensure_future(anext(events))
         finally:
             pending.cancel()
             with suppress(asyncio.CancelledError, StopAsyncIteration, Exception):

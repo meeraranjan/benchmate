@@ -40,6 +40,12 @@ class EstopOut(BaseModel):
     stopped: bool = True
 
 
+class TtsIn(BaseModel):
+    text: str = Field(..., min_length=1, max_length=400)
+    voice: str | None = Field(None, max_length=40)  # a Kokoro voice id, e.g. "af_heart"
+    speed: float | None = Field(None, ge=0.5, le=2.0)
+
+
 class DebugHandIn(BaseModel):
     in_zone: bool
 

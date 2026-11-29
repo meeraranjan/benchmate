@@ -151,7 +151,6 @@ class EventType(StrEnum):
     CONTRACT = "contract"  # {"agreed": bool, "robot_scope": str, "human_scope": str, "hooks": [str]}
     METRIC = "metric"  # {"name": str, "value": float}
     LOG = "log"  # {"level": "info"|"warn"|"error", "text": str}  -- debug panel only
-    FRAME = "frame"  # {"jpeg_b64": str}  -- /stream video only: sent as `event: frame`, never on the bus
 
 
 EventSource = Literal["orchestrator", "planner", "safety", "world", "hud", "skills"]

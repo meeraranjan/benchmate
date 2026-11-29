@@ -21,6 +21,29 @@ from collections import deque
 
 from app.contracts import KIND_TO_BIN, EventBus, EventType, MessageKind, Phase, TaskFrame, classify_message
 from app.planner import APP_TOOLS, PlannerContext, PlannerError, ToolCall, encode_scene
+
+# Choices when turn 0 can't detect the parts. Neither may start with a control word
+# ("continue", "cancel", ...), or classify_message would route the button as CONTROL.
+DETECT_RETRY = "try again"
+DETECT_SKIP = "start without parts"
+
+
+def detect_failure_reason(error: Exception) -> str:
+    """A short, plain reason for the chat, from a detect_items PlannerError."""
+    text = str(error).lower()
+    if "429" in text or "resource_exhausted" in text or "quota" in text or "budget" in text:
+        return "the Gemini quota or budget is used up"
+    if "401" in text or "403" in text or "permission" in text or "api key" in text or "api_key" in text:
+        return "the Gemini API key was refused"
+    if "no answer within" in text or "timeout" in text or "timed out" in text:
+        return "the vision model took too long"
+    if "bad json" in text:
+        return "the vision model's answer was unreadable"
+    if "no detector" in text:
+        return "there's no part detector in this mode"
+    if any(w in text for w in ("connect", "network", "nodename", "unreachable", "ssl", "dns")):
+        return "I couldn't reach the vision model"
+    return "the vision model failed"
 from skills import tools as skill_tools
 from skills.results import CODES
 
@@ -150,15 +173,41 @@ class Orchestrator:
     async def _turn_zero(self) -> None:
         self._need_turn0 = False
         jpeg, wrist = await self._survey()
+        if jpeg is None and self.planner.needs_image:
+            self._log("warn", "turn 0 detect_items: no scene image")
+            self._ask_detect_again("I couldn't get a picture of the table from the camera.")
+            return
         try:
-            detections = await self.planner.detect_items(jpeg, wrist_jpeg=wrist)
+            detections = await (self.planner.detect_items(jpeg, wrist_jpeg=wrist) if wrist else self.planner.detect_items(jpeg))
         except PlannerError as error:
             self._log("warn", f"turn 0 detect_items: {error}")
-            self._say("I couldn't look at the table, so my inventory is empty.")
-            detections = []
+            self._ask_detect_again(f"I couldn't see the parts on the table: {detect_failure_reason(error)}.")
+            return
+        if not detections:
+            self._log("warn", "turn 0 detect_items: no parts found")
+            self._ask_detect_again("I don't see any parts on the table.")
+            return
         self.world.init_from_detections(detections)
         self._recount()
         await self._propose_contract(jpeg)
+
+    def _ask_detect_again(self, problem: str) -> None:
+        """Turn 0 found nothing usable: say why and let the person retry, instead of proposing
+        an empty split that would 'finish' a sort of zero parts."""
+        self._open_question(f"{problem} Try again, or start without parts?",
+                            [DETECT_RETRY, DETECT_SKIP], {"kind": "detect"})
+
+    def _resolve_detect_question(self, text: str) -> None:
+        words = text.lower()
+        if any(w in words for w in ("try", "again", "retry", "look", "yes")):
+            self._need_turn0 = True
+            self._say("Looking at the table again.")
+        else:
+            self.world.init_from_detections([])
+            self._recount()
+            self._need_contract = True
+            self._say("Starting with an empty inventory. Ask me for a part, or press Reset to look again.")
+        self._poke()
 
     async def _propose_contract(self, jpeg: bytes | None = None) -> None:
         self._need_contract = False
@@ -192,9 +241,11 @@ class Orchestrator:
         self.world.needs_reconcile = False  # one attempt per trip, even if it fails
         jpeg, wrist = await self._survey()
         try:
-            detections = await self.planner.detect_items(jpeg, wrist_jpeg=wrist)
+            detections = await (self.planner.detect_items(jpeg, wrist_jpeg=wrist) if wrist else self.planner.detect_items(jpeg))
         except PlannerError as error:
             self._log("warn", f"reconcile skipped: {error}")
+            self._say(f"I couldn't re-check the table after the hand left ({detect_failure_reason(error)}), "
+                      "so my parts list may be out of date.")
             return
         trips = self.safety.state.trips
         hand = trips != self._trips_at_reconcile
@@ -672,6 +723,9 @@ class Orchestrator:
         question = self._close_question()
         if question is None:
             self._request(text, source)
+            return
+        if (question.get("context") or {}).get("kind") == "detect":
+            self._resolve_detect_question(text)
             return
         top = self.stack.top()
         if top is not None and top.attempts:

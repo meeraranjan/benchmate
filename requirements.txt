@@ -20,6 +20,19 @@ pyyaml
 mediapipe
 python-dotenv
 
+# Voice (HUD). Speech to text needs no packages: it is the browser's Web Speech API
+# (static/voice.js, Chrome/Edge). Spoken replies use Kokoro-82M (Apache 2.0) on the CPU through
+# ONNX Runtime (app/api/tts.py); without it the HUD falls back to the browser's voice.
+# Model files (~120 MB, git-ignored), from benchmate/:
+#   curl -fL -o models/kokoro-v1.0.int8.onnx https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx
+#   curl -fL -o models/voices-v1.0.bin https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
+onnxruntime>=1.20.1
+espeakng-loader>=0.2.4
+phonemizer-fork>=3.3.2
+kokoro-onnx>=0.5.0 ; python_version < "3.14"
+# kokoro-onnx 0.5.0 declares Python <3.14 but is pure Python. On 3.14 install it by hand:
+#   pip install --no-deps --ignore-requires-python kokoro-onnx
+
 # Tests (pyproject dev group)
 pytest>=8
 pytest-asyncio>=0.24

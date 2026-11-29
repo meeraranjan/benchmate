@@ -1,9 +1,5 @@
-"""
-Event bus for orchestrator to publish towards. 
+"""Kept for old imports only. The real event bus is `app.contracts.EventBus` (AGENTS.md §5.4)."""
 
-Frontend opens SSE stream to listen robot action events 
-"""
+from app.contracts import Event, EventBus, EventType
 
-class EventBus:
-    pass
-
+__all__ = ["Event", "EventBus", "EventType"]

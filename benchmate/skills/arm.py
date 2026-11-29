@@ -47,6 +47,19 @@ PARK_XYZ = (0.19, 0.0, 0.075)
 CLOSE_SPEED = 0.2  # rad/s
 # Joint speed for ordinary moves: a little under the SO-101 profile's 2.5 rad/s maximum.
 DEFAULT_SPEED = 2.0  # rad/s
+# Fixed rotation per camera, applied to every frame before anything uses it (skills, scene
+# map, planner, safety gate, HUD), so pixels everywhere refer to the same upright image.
+# The phone overhead streams sideways. Cameras not listed here are used as they arrive.
+CAMERA_ROTATIONS: dict[str, int] = {"phone_overhead": cv2.ROTATE_90_CLOCKWISE}
+
+
+def decode_frame(camera: str, jpeg: bytes) -> np.ndarray:
+    """A station JPEG from `camera` -> upright BGR image (rotated per CAMERA_ROTATIONS)."""
+    image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise RuntimeError(f"camera {camera} returned an undecodable frame")
+    rotation = CAMERA_ROTATIONS.get(camera)
+    return image if rotation is None else cv2.rotate(image, rotation)
 
 
 def radial_approach(x: float, y: float, tilt: float) -> list[float]:
@@ -330,12 +343,8 @@ class Arm:
     # ---- cameras -------------------------------------------------------------------------
 
     async def frame(self, camera: str) -> np.ndarray:
-        """Latest JPEG from a station camera, decoded to a BGR image."""
-        jpeg = (await self.station.camera_jpeg(camera)).jpeg
-        image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-        if image is None:
-            raise RuntimeError(f"camera {camera} returned an undecodable frame")
-        return image
+        """Latest JPEG from a station camera, decoded to an upright BGR image."""
+        return decode_frame(camera, (await self.station.camera_jpeg(camera)).jpeg)
 
     async def wrist_frame(self) -> np.ndarray:
         return await self.frame(self.wrist_camera)

@@ -27,7 +27,7 @@ import cyclopts
 import numpy as np
 
 from hebbian_rua import StationClient
-from skills.arm import Arm
+from skills.arm import Arm, decode_frame
 from skills.calibration import Calibration, tool_transform
 from skills.place import CARRY_Z
 from skills.vision import find_blob, skin_detector
@@ -43,8 +43,7 @@ app = cyclopts.App(help=__doc__)
 
 
 async def _frame(station: StationClient, camera: str) -> np.ndarray:
-    jpeg = (await station.camera_jpeg(camera)).jpeg
-    return cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    return decode_frame(camera, (await station.camera_jpeg(camera)).jpeg)
 
 
 @app.default

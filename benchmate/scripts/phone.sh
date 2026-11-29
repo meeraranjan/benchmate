@@ -19,7 +19,10 @@ case "${1:-up}" in
     mkdir -p "$DIR"
     curl -sf -m 10 "http://$HTTP/cameras/phone_overhead" -o "$DIR/overhead.jpg" ||
       { echo "no phone frame yet (cameras: $(curl -s -m 5 http://$HTTP/cameras))"; exit 1; }
-    echo "saved $DIR/overhead.jpg"; exit 0 ;;
+    # Rotate exactly as the skills do (skills/arm.py CAMERA_ROTATIONS).
+    uv run python -c 'import sys, cv2; from skills.arm import decode_frame
+p = sys.argv[1]; cv2.imwrite(p, decode_frame("phone_overhead", open(p, "rb").read()))' "$DIR/overhead.jpg"
+    echo "saved $DIR/overhead.jpg (rotated as the skills see it)"; exit 0 ;;
 esac
 
 if [[ ! -f .env ]] && ! [[ -f "$HOME/.livekit/cli-config.yaml" ]]; then

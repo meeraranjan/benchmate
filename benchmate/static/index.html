@@ -171,7 +171,12 @@
   .slog .s { font-weight: 700; margin-right: 6px; }
   .slog.trip .s, .slog.warn .s { color: var(--warn); } .slog.clear .s { color: var(--ok); }
   .slog.error .s, .slog.estop .s { color: var(--danger); } .slog.info .s { color: var(--muted); }
-  .slog .err { display: block; color: var(--danger); white-space: pre-wrap; word-break: break-word; }
+  .slog .err { display: block; color: var(--danger); white-space: pre-wrap; word-break: break-word; margin-top: 2px; }
+  .slog.error { background: color-mix(in srgb, var(--danger) 12%, transparent); border-left: 3px solid var(--danger);
+                padding-left: 6px; margin: 2px 0; border-radius: 4px; }
+  .slog.error > span:nth-child(2) { font-weight: 600; }
+  .slog.warn { border-left: 3px solid var(--warn); padding-left: 6px; }
+  .slog.warn .err { color: var(--warn); }
   .slog img { width: 72px; border-radius: 4px; border: 1px solid var(--line); cursor: zoom-in; }
   details.debug summary .n { color: var(--danger); margin-left: 6px; }
 
@@ -219,7 +224,7 @@
   <span class="spacer"></span>
   <button id="tts" aria-pressed="false" title="Speak BenchMate's replies aloud">🔈 Voice replies: off</button>
   <button id="reset" title="Start a new task session">Reset</button>
-  <button id="resume" title="Continue after a stop, or finish a waiting task">Resume</button>
+  <button id="resume" disabled title="Available only when the arm is stopped">Resume</button>
   <button id="estop" title="Emergency stop (Esc)">EMERGENCY STOP<kbd>Esc</kbd></button>
 </header>
 <div id="banner" role="alert"></div>
@@ -289,7 +294,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const ui = { chat: $("chat"), activity: $("activity"), debug: $("debuglog") };
-  const S = { seen: new Set(), maxId: 0, safety: {}, phase: null, contractShown: false, events: 0, planNow: null, liveSince: Infinity };
+  const S = { seen: new Set(), maxId: 0, safety: {}, phase: null, contractShown: false, events: 0, planNow: null, liveSince: Infinity, topWaiting: false };
 
   // ---- HTTP ------------------------------------------------------------------------------
   function describe(detail) {
@@ -347,6 +352,22 @@
   function setPhase(phase) {
     S.phase = phase; const b = $("phase"); b.textContent = phase || "—";
     b.className = "badge " + (phase === "ESTOPPED" ? "danger" : phase === "PAUSED" || phase === "AWAITING_USER" ? "warn" : "accent");
+    updateResume();
+  }
+
+  // Resume only makes sense while the arm is stopped: a user stop (PAUSED), an e-stop, or a
+  // task holding still and waiting for "done" (POST /resume = done then, §5.7).
+  function updateResume() {
+    const btn = $("resume"); if (!btn) return;
+    const s = S.safety || {};
+    const stopped = S.phase === "PAUSED" || S.phase === "ESTOPPED" || s.estop || s.user_paused;
+    const ok = stopped || S.topWaiting;
+    btn.disabled = !ok;
+    btn.title = s.estop || S.phase === "ESTOPPED" ? "Clear the emergency stop and continue"
+      : stopped ? "Continue after the stop"
+      : S.topWaiting ? "Finish the task that is waiting for you (done)"
+      : s.hand_in_zone ? "The arm resumes by itself once the hand leaves the work area"
+      : "Available only when the arm is stopped";
   }
   function setSafety(patch) {
     Object.assign(S.safety, patch);
@@ -355,6 +376,7 @@
     else if (s.hand_in_zone) { b.textContent = "HAND IN ZONE"; b.className = "badge warn"; }
     else if (s.user_paused) { b.textContent = "PAUSED"; b.className = "badge warn"; }
     else { b.textContent = "MOTION OK"; b.className = "badge ok"; }
+    updateResume();
   }
   function setConn(on) {
     $("conn").classList.toggle("on", on);
@@ -506,7 +528,10 @@
     stickToBottom(ui.debug, () => ui.debug.appendChild(line));
     while (ui.debug.childElementCount > 300) ui.debug.firstElementChild.remove();
     if (source === "safety") {
-      safetyLine({ kind: level, label: level, reason: text, ts });
+      // "NO HAND DETECTION: FileNotFoundError: ..." -> headline + error detail on its own line
+      const cut = level === "error" || level === "warn" ? text.indexOf(": ") : -1;
+      const head = cut > 0 ? text.slice(0, cut) : text, detail = cut > 0 ? text.slice(cut + 2) : "";
+      safetyLine({ kind: level, label: level === "error" ? "ERROR" : level, reason: head, error: detail, ts });
       if (level === "error") safetyError({ reason: "Safety loop error", error: text, ts });
       return;
     }
@@ -555,6 +580,8 @@
   }
 
   function renderStack(frames) {
+    S.topWaiting = !!(frames[0] && frames[0].status === "waiting_user");
+    updateResume();
     const box = $("stack"); box.replaceChildren();
     $("stackMeta").textContent = frames.length ? `${frames.length} frame${frames.length > 1 ? "s" : ""}` : "";
     if (!frames.length) { box.appendChild(el("span", "meta", "Empty.")); return; }
@@ -755,6 +782,7 @@
   document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") { ev.preventDefault(); estop(); } });
 
   $("resume").onclick = async () => {
+    if ($("resume").disabled) return;
     try { await post("/resume"); } catch (err) { toast(`Resume failed: ${err.message}`); }
   };
   $("reset").onclick = async () => {

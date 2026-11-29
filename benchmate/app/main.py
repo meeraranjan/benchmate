@@ -67,6 +67,10 @@ def safety_settings(settings: dict, mode: str, data_dir: Path) -> dict:
     safety = dict(settings.get("safety", {}))
     model = Path(safety.get("hand_model", "models/hand_landmarker.task"))
     safety["hand_model"] = str(model if model.is_absolute() else ROOT / model)
+    if mode == "mock":
+        # The mock's synthetic scene has no hands to find (fake them with /hand or /debug/hand).
+        # Running MediaPipe on it only burns CPU, and one tracker per test hung the test suite.
+        safety["hand_model"] = ""
     return {**settings, "safety": safety,
             "scene_map_path": str(ROOT / "config" / ("sim_scene_map.json" if mode == "sim" else "scene_map.json")),
             "safety_dir": str(data_dir / "safety")}

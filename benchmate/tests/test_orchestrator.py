@@ -20,10 +20,12 @@ async def until(predicate, timeout=10.0, step=0.01):
 
 
 @asynccontextmanager
-async def running(tmp_path, *, failure_rate=0.0, delay=0.0, seed=1):
+async def running(tmp_path, *, failure_rate=0.0, delay=0.0, seed=1, prepare=None):
     settings = load_settings()
     async with session(settings, "mock", "fake", data_dir=tmp_path, failure_rate=failure_rate, delay=delay, seed=seed) as s:
         s.orchestrator.tick = 0.02
+        if prepare is not None:
+            prepare(s)  # before turn 0
         tasks = [asyncio.create_task(s.orchestrator.run()), asyncio.create_task(s.safety.run())]
         await until(lambda: s.orchestrator.contract["robot_scope"])
         try:
@@ -316,3 +318,109 @@ async def test_hold_board_handover_only_while_the_arm_waits(tmp_path):
         await until(lambda: o.stack.top() is not None and o.stack.top().kind == "SORT_KIT")
         assert calls == [("hold_board", False), ("set_down", False)]  # the arm never moves with hand checks off
         assert not s.safety.state.handover_allowed
+
+
+
+# ---- keeping the inventory up to date, and not nagging -------------------------------------
+
+
+def chats(s, text):
+    return [e for e in s.bus.history if e.type == EventType.CHAT and e.payload["role"] == "robot" and text in e.payload["text"]]
+
+
+async def test_a_part_hidden_at_turn_zero_is_found_and_sorted(tmp_path):
+    def hide(s):
+        next(i for i in s.bench.items if i.id == "wheel_02").status = "hidden"  # e.g. under the arm
+        s.orchestrator.refresh_s = 0.3
+
+    async with running(tmp_path, delay=0.05, prepare=hide) as s:
+        o = s.orchestrator
+        assert len(s.world.items()) == 4  # turn 0 couldn't see it
+        await o.on_command("agree", "button")
+        next(i for i in s.bench.items if i.id == "wheel_02").status = "unsorted"  # the arm moved away
+        await until(lambda: o.phase == Phase.DONE, timeout=20)
+        assert len(s.world.items()) == 5 and all(i.status.startswith("sorted:") for i in s.world.items())
+        assert all(i.status.startswith("sorted:") for i in s.bench.items)
+        assert chats(s, "I see new parts")
+
+
+async def test_new_parts_after_done_restart_sorting(tmp_path):
+    from stubs.mock_robot import MockItem
+
+    async with running(tmp_path, delay=0.02) as s:
+        o = s.orchestrator
+        await o.on_command("agree", "button")
+        await until(lambda: o.phase == Phase.DONE)
+        o.refresh_idle_s = 0.2
+        s.bench.items.append(MockItem("extra", "motor", (480, 400), (30, 200, 240)))  # someone adds a motor
+        await until(lambda: o.phase == Phase.SORTING, timeout=5)
+        await until(lambda: o.phase == Phase.DONE, timeout=10)
+        assert s.bench.items[-1].status == "sorted:motors"
+        assert len(s.world.items(status="sorted:motors")) == 3 and chats(s, "Sorting them too")
+
+
+async def test_a_missing_part_seen_again_keeps_its_id(tmp_path):
+    async with running(tmp_path) as s:
+        o = s.orchestrator
+        s.world.set_status("motor_01", "missing", "test: not seen once")
+        await o._reconcile("routine check")
+        assert s.world.get("motor_01").status == "unsorted"
+        assert len(s.world.items(kind="motor")) == 2  # no duplicate motor_03
+        assert chats(s, "Found motor_01 again")
+
+
+async def test_the_hand_prompt_is_said_once_per_delivery(tmp_path, monkeypatch):
+    import app.orchestrator as orchestrator_module
+
+    monkeypatch.setattr(orchestrator_module, "REPEAT_WINDOW_S", 0.0)  # test the once-per-delivery rule alone
+    async with running(tmp_path, delay=0.02) as s:
+        o = s.orchestrator
+        s.bench.hand_pixel = None  # no hand found: every hand-over attempt fails with no_hand
+        await o.on_command("agree", "button")
+        await until(lambda: o.stack.top().cursor.get("done", 0) >= 1)
+        await o.on_command("pass me the screwdriver", "text")
+        await until(lambda: o.question is not None, timeout=10)  # first try, one retry, then it asks
+        await o.on_command("ready, my hand is open", "button")  # the choice button's text -> another attempt
+        await until(lambda: o.question is not None, timeout=10)
+        assert len(chats(s, "Hold your open hand out")) == 1
+        s.bench.hand_pixel = (520, 330)
+        await o.on_command("ready, my hand is open", "button")
+        await until(lambda: s.world.get("tool_01").status == "handed_to_human", timeout=10)
+        assert len(chats(s, "Hold your open hand out")) == 1
+
+
+async def test_the_robot_never_repeats_a_sentence_within_seconds(tmp_path):
+    async with running(tmp_path) as s:
+        o = s.orchestrator
+        o._say("Same thing.")
+        o._say("Same thing.")
+        o._say("Something else.")
+        assert len(chats(s, "Same thing.")) == 1 and len(chats(s, "Something else.")) == 1
+
+
+async def test_interrupted_again_and_again_counts_as_a_failure(tmp_path):
+    async with running(tmp_path) as s:
+        o = s.orchestrator
+        await o.on_command("agree", "button")
+        await o.on_command("stop", "text")  # freeze the loop; drive _after_result directly
+        frame = o.stack.top()
+        failed = {"success": False, "code": "error", "message": "x", "holding": None, "retry_helps": False}
+        args = {"target": {"box_2d": [1, 2, 3, 4]}, "label": "motor_01"}
+        o._after_result(frame, "pick_part", args, failed, True, None)
+        o._after_result(frame, "pick_part", args, failed, True, None)
+        assert o.question is None and frame.attempts == 0  # twice: just re-check
+        o._after_result(frame, "pick_part", args, failed, True, None)
+        assert o.question is not None  # the third time it stops looping and asks
+
+
+
+async def test_any_text_answers_an_open_question_and_numbers_pick_a_choice(tmp_path):
+    async with running(tmp_path) as s:
+        o = s.orchestrator
+        await o.on_command("agree", "button")
+        await o.on_command("stop", "text")
+        o._open_question("Try again?", ["try again", "skip this part"])
+        assert (await o.on_command("2", "text"))["kind"] == "answer"
+        assert o.question is None and o.inbox[-1]["text"] == "skip this part"
+        o._open_question("Which one?", ["the left one"])
+        assert (await o.on_command("?", "text"))["kind"] == "answer" and o.question is None

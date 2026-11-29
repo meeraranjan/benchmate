@@ -501,7 +501,7 @@ the HUD's safety error popup; every safety event and safety-loop log line is lis
 | CONTROL `done` | "done", "finished", **Resume** while a HOLD_BOARD is waiting | code | complete the waiting top frame; if none, say "Nothing to finish." | < 0.5 s |
 | CONTROL `cancel` | "never mind", "cancel that" | code | mark the top **interrupt** frame `cancelled` and pop it (never the SORT_KIT frame); if the arm is holding the item, the next planner turn decides where it goes | < 0.5 s |
 | CONTROL `agree` | "Agreed, start", **Agree & Start** | code | `contract.agreed = True`, push SORT_KIT, phase → `SORTING` | < 0.5 s |
-| ANSWER | any non-control text while a question is open; a choice button | planner | resolve the question, phase → previous, wake the loop | ack < 0.5 s, act in 1–3 s |
+| ANSWER | any non-control text while a question is open (even "?"); a choice button, or its number ("2") | planner | resolve the question, phase → previous, wake the loop | ack < 0.5 s, act in 1–3 s |
 | REQUEST | "pass me a motor", "which one is the screwdriver?" | planner inbox | a robot ack `chat` immediately ("On it after this move."), then handled on the next turn | ack < 0.5 s |
 
 `POST /resume` = CONTROL `done` if the top frame is `waiting_user`, otherwise CONTROL `continue`.
@@ -529,8 +529,19 @@ the HUD's safety error popup; every safety event and safety-loop log line is lis
 - **Interrupted results:** remember `safety.trips` and the pause count before each skill call. If
   either changed, add `"interrupted": true` to the `skill` event. Tell Gemini "interrupted by a
   safety stop: re-check the scene"; it doesn't count as an attempt.
-- **Reconcile first:** if `world.needs_reconcile`, run `detect_items(scene)` →
-  `world.reconcile(...)` before the next planner turn.
+- **Keeping the inventory up to date:** the orchestrator re-detects the parts (`detect_items` →
+  `world.reconcile`), so parts hidden at turn 0 (e.g. under the arm) and parts added later are found:
+  - after a hand trip clears (`world.needs_reconcile`), before anything else;
+  - every `world.refresh_s` (20 s) while sorting, between moves, with the gripper empty, never during
+    a delivery or a held board. W1's `bench.survey()` lifts the arm out of the camera's view first;
+  - once more before saying "All sorted";
+  - when a pick finds nothing where the part was (`not_found`);
+  - every `world.refresh_idle_s` (60 s) once everything is sorted; new parts restart sorting.
+
+  A part marked `missing` or `taken_by_human` that is seen again near its last spot goes back to
+  `unsorted` **with its old id** (through `world.set_status`, before `reconcile`), instead of turning
+  into a duplicate. New and found-again parts are announced ("I see new parts: motor_03"). Each
+  re-check is one `detect_items` call (about $0.004 with Gemini); 0 turns either timer off.
 - **SORT_KIT cursor:** `{"done", "total", "current"}`. `total` = parts sorted so far + parts
   still `unsorted` + the one in the gripper, recomputed after every result and reconcile. So parts
   taken by the human, handed over or marked missing drop out of it.
@@ -569,8 +580,9 @@ falls back to a fixed zone only when it doesn't know where the arm is.
   `world.needs_reconcile = True`.
 - **`handover_allowed`: while it's on, the gate checks no hands at all.** So the orchestrator keeps
   it as short as possible:
-  - A delivery always **picks the part first** with the gate fully on. `handover_allowed` is True
-    only during the `deliver_to_hand` call that hands over the part already held. Any
+  - A delivery always **picks the part first** with the gate fully on. `handover_allowed` goes True
+    when the hand-over of the part already held starts, and stays True across failed attempts (the
+    person's hand is still out next to the arm) until the delivery task ends or any other skill starts. Any
     `deliver_to_hand` with a target is split in code into `pick_part` then the hand-over, and the
     model isn't given `deliver_to_hand` at all.
   - HOLD_BOARD: True only while the arm holds the board still and the frame is `waiting_user`.
@@ -789,11 +801,14 @@ safety:                    # W2's gate (AGENTS.md §5.9): moving bubbles, fixed 
   clear_seconds: 1.0       # no tripping hand for this long before releasing
   robot_radius_mm: 70      # robot bubble: a capsule from the base to the tool, this thick
   hand_radius_mm: 100      # hand bubble: at least this radius around each hand's landmarks
-  state_hz: 5              # how often the gate reads bench.state() for the tool position
-  state_timeout_s: 0.2     # one state read longer than this counts as missed
-  state_stale_s: 0.6       # no fresh arm state for this long -> fall back to the fixed arm_zone
+  state_hz: 25             # how often the gate reads bench.state() (a read takes ~0.3 ms on the real station)
+  state_timeout_s: 0.1     # one state read longer than this counts as missed
+  state_stale_s: 0.3       # no fresh arm state for this long -> fall back to the fixed arm_zone
   zone_margin_mm: 40       # fallback only: arm_zone grown by this (hands float above the table)
   hand_model: models/hand_landmarker.task
+world:                     # keeping the inventory up to date (AGENTS.md §5.8)
+  refresh_s: 20            # re-check the table this often while sorting (between moves, gripper empty); 0 = off
+  refresh_idle_s: 60       # and this often once everything is sorted (new parts restart sorting); 0 = off
 kinds: {motor: motors, wheel: wheels, tool: tools}
 demo: {max_items: 5}
 
@@ -870,10 +885,11 @@ logs `stand-in: ...` at startup when it can't:
   clearing either, it calls `bench.release_motion()` only if `state.motion_allowed`, so a hand still
   in the zone keeps the hold. Your clear path must do the same, and must set
   `world.needs_reconcile = True`.
-- `set_handover(True)` right before a `deliver_to_hand` (always with the part already held), and
-  `set_handover(False)` in a `finally` right after it. For HOLD_BOARD: True once `hold_board`
-  succeeds and the frame waits, False on "done" before `set_down`, on cancel and on reset. Never
-  during a pick, a place, `hold_board` or `set_down` (tested in `tests/test_orchestrator.py`).
+- `set_handover(True)` when a `deliver_to_hand` starts (always with the part already held). It stays
+  True across retries of that delivery, and goes False when the DELIVER_PART frame ends (done,
+  failed or cancelled) or any other skill starts. For HOLD_BOARD: True once `hold_board` succeeds and
+  the frame waits, False on "done" before `set_down`, on cancel and on reset. Never during a pick, a
+  place, `hold_board` or `set_down` (tested in `tests/test_orchestrator.py`).
 - `run()` is started by `main.py` next to the orchestrator; `latest_jpeg()` is the `/video` frame.
 - **Threading:** call `world.annotate(frame)` on the event loop, not inside `asyncio.to_thread`. The
   inventory changes on the loop, and reading it from a worker thread raised "dictionary changed size
@@ -910,6 +926,15 @@ logs `stand-in: ...` at startup when it can't:
   for mock and sim, but restart the app after using `/debug/hand` or `/hand`.
 - W4: call `bridge.get_frame_fn()` on the event loop, not in `asyncio.to_thread`. W2's
   `latest_jpeg()` draws the inventory, which changes on the loop.
+
+**Talking to the person:** the hand-over prompt ("Hold your open hand out now, palm up and still")
+is said once per delivery, not on every attempt; after a failed attempt the question says what to do.
+The robot never says the same sentence twice within 8 s, whatever loop asks it to. A skill result
+that is *interrupted* three times in a row counts as a failed attempt, so it can't retry forever.
+
+**Mock mode runs no hand detection:** `app.main` gives the gate no hand model in mock mode. The
+synthetic image has no hands (fake them with `/hand` or `/debug/hand`), and building a MediaPipe
+tracker per test hung `tests/test_orchestrator.py`. W2: `SafetyGate.stop()` never closes its tracker.
 
 **Steps decided in code, not by the model** (cheaper and more reliable): placing a just-picked
 SORT_KIT part in `KIND_TO_BIN[kind]` (the fast path, skipped while messages are waiting); for

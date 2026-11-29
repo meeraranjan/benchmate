@@ -17,6 +17,9 @@ safety:                    # W2's gate (AGENTS.md §5.9): moving bubbles, fixed 
   state_stale_s: 0.3       # no fresh arm state for this long -> fall back to the fixed arm_zone
   zone_margin_mm: 40       # fallback only: arm_zone grown by this (hands float above the table)
   hand_model: models/hand_landmarker.task
+world:                     # keeping the inventory up to date (AGENTS.md §5.8)
+  refresh_s: 20            # re-check the table this often while sorting (between moves, gripper empty); 0 = off
+  refresh_idle_s: 60       # and this often once everything is sorted (new parts restart sorting); 0 = off
 kinds: {motor: motors, wheel: wheels, tool: tools}
 demo: {max_items: 5}
 

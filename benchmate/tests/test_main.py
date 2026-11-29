@@ -72,3 +72,4 @@ def test_safety_settings_pick_the_scene_map_for_the_mode(tmp_path):
     assert real["scene_map_path"].endswith("config/scene_map.json")
     assert sim["safety"]["hand_model"].startswith(str(ROOT)) and sim["safety_dir"] == str(tmp_path / "safety")
     assert settings["safety"]["hand_model"] == "models/hand_landmarker.task"  # the shared settings are not changed
+    assert safety_settings(settings, "mock", tmp_path)["safety"]["hand_model"] == ""  # no MediaPipe on the mock

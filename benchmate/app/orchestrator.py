@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import math
 import time
 import traceback
 from collections import deque
@@ -52,6 +53,9 @@ VERBS = {"pick_part": "pick up", "place_in_bin": "put away", "deliver_to_hand": 
          "park_arm": "park", "hold_board": "hold the board", "set_down": "set down the board"}
 PUSHABLE = ("DELIVER_PART", "HOLD_BOARD", "CUSTOM")
 MAX_NO_PROGRESS_TURNS = 4
+MAX_INTERRUPTED_STREAK = 3  # interrupted results in a row before one counts as a failed attempt
+REPEAT_WINDOW_S = 8.0  # the robot never says the same sentence twice within this
+REVIVE_RADIUS = 80  # 0-1000 scale, as WorldState's MATCH_RADIUS (§5.5)
 _question_ids = itertools.count(1)
 
 
@@ -98,6 +102,15 @@ class Orchestrator:
         self._skill_running: str | None = None
         self._pending_call: ToolCall | None = None  # a step decided in code, run on the next loop pass
         self._handover_active = False  # the bubble gate is switched off for a delivery task
+        # Keeping the inventory up to date (§5.8): re-check the table on a timer, not only after
+        # a hand trip, so parts hidden at turn 0 or added later are found.
+        world = settings.get("world") or {}
+        self.refresh_s = float(world.get("refresh_s", 20))  # while sorting; 0 = off
+        self.refresh_idle_s = float(world.get("refresh_idle_s", 60))  # when everything is sorted; 0 = off
+        self._last_refresh = time.monotonic()
+        self._refresh_requested: str | None = None  # a reason to re-check at the next safe moment
+        self._interrupted_streak = 0
+        self._said: dict[str, float] = {}  # robot sentence -> when it was last said
         self._stopping = False
 
     # ==== the main loop ====================================================================
@@ -129,17 +142,27 @@ class Orchestrator:
             return
         if self.phase == Phase.DONE and self.inbox:
             self._set_phase(Phase.SORTING, "new request")
+        if self.phase == Phase.DONE and self._refresh_due(self.refresh_idle_s):
+            await self._reconcile("idle check")
+            if self.world.items("unsorted") and self.stack.top() is None:
+                self._restart_sorting()
+            return
         if self.phase not in ACTIVE or not self.safety.state.motion_allowed:
             await self._idle()
             return
         if self.world.needs_reconcile:
-            await self._reconcile()
+            await self._reconcile("hand left")
+        elif self._refresh_due(self.refresh_s):
+            await self._reconcile(self._refresh_requested or "routine check")
         self._sync_phase()
         frame = self.stack.top()
         if frame is None and not self.inbox:
             self._set_phase(Phase.DONE, "nothing left to do")
             return
         if frame is not None and frame.kind == "SORT_KIT" and not self.inbox and self._sort_complete():
+            if self.refresh_s > 0 and time.monotonic() - self._last_refresh > min(5.0, self.refresh_s):
+                await self._reconcile("before finishing")  # a part hidden earlier, or a new one?
+                return
             self._pop("done")
             self._say("All sorted.")
             return
@@ -237,20 +260,80 @@ class Orchestrator:
 
     # ==== reconcile (§5.8 "reconcile first") ================================================
 
-    async def _reconcile(self) -> None:
+    def _refresh_due(self, interval: float) -> bool:
+        """Is it time (and safe) to re-check the table? Only between moves, with the gripper empty
+        (a held part and the arm hide the table), never during a delivery or a held board."""
+        if self._refresh_requested is None and (interval <= 0 or time.monotonic() - self._last_refresh < interval):
+            return False
+        if not self.safety.state.motion_allowed or self.question is not None or self._skill_running:
+            return False
+        top = self.stack.top()
+        return self._holding() is None and (top is None or top.kind == "SORT_KIT")
+
+    def _restart_sorting(self) -> None:
+        """Everything was sorted, and a re-check found new parts: sort those too."""
+        unsorted = self.world.items("unsorted")
+        self.stack.push(TaskFrame("SORT_KIT", cursor={"done": 0, "total": len(unsorted), "current": None}))
+        self._set_phase(Phase.SORTING, "new parts on the table")
+        self._say("Sorting them too.")
+        self._poke()
+
+    def _revive_seen_again(self, detections: list[dict]) -> list:
+        """A part marked missing or taken that is seen again near its last spot comes back as
+        unsorted with its old id, before reconcile (which only matches unsorted parts) would add
+        it as a new part. Uses only WorldState's public set_status."""
+        revived = []
+        unsorted = [i for i in self.world.items("unsorted") if i.box_2d]
+
+        def centre(box):
+            return ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+
+        free = list(detections)
+        for item in [i for i in self.world.items() if i.status in ("missing", "taken_by_human") and i.box_2d]:
+            near = [d for d in free if d.get("kind") == item.kind and d.get("box_2d")
+                    and math.dist(centre(d["box_2d"]), centre(item.box_2d)) <= REVIVE_RADIUS]
+            if not near:
+                continue
+            best = min(near, key=lambda d: math.dist(centre(d["box_2d"]), centre(item.box_2d)))
+            claimed = any(u.kind == item.kind and math.dist(centre(best["box_2d"]), centre(u.box_2d))
+                          < math.dist(centre(best["box_2d"]), centre(item.box_2d)) for u in unsorted)
+            if claimed:
+                continue  # that detection is a part we already track
+            free.remove(best)
+            self.world.set_status(item.id, "unsorted", "seen again")
+            revived.append(item)
+        return revived
+
+    async def _reconcile(self, reason: str = "hand left") -> None:
+        """Re-detect the parts and update the inventory: after a hand trip (§5.8), and on the
+        refresh timer, before finishing, or when a pick found nothing (see _refresh_due)."""
         self.world.needs_reconcile = False  # one attempt per trip, even if it fails
+        self._refresh_requested = None
+        self._last_refresh = time.monotonic()
         jpeg, wrist = await self._survey()
         try:
             detections = await (self.planner.detect_items(jpeg, wrist_jpeg=wrist) if wrist else self.planner.detect_items(jpeg))
         except PlannerError as error:
-            self._log("warn", f"reconcile skipped: {error}")
-            self._say(f"I couldn't re-check the table after the hand left ({detect_failure_reason(error)}), "
-                      "so my parts list may be out of date.")
+            self._last_refresh = time.monotonic()
+            self._log("warn", f"re-check ({reason}) skipped: {error}")
+            if reason == "hand left":
+                self._say(f"I couldn't re-check the table after the hand left ({detect_failure_reason(error)}), "
+                          "so my parts list may be out of date.")
             return
+        self._last_refresh = time.monotonic()
         trips = self.safety.state.trips
         hand = trips != self._trips_at_reconcile
         self._trips_at_reconcile = trips
+        revived = self._revive_seen_again(detections)
         changed = self.world.reconcile(detections, hand_trip_since_last=hand)
+        self._log("info", f"re-checked the table ({reason}): {len(detections)} parts seen, "
+                          f"{len(changed)} changed, {len(revived)} seen again")
+        new = [i.id for i in changed if i.status == "unsorted" and (i.note or "").startswith("new")]
+        if new:
+            self._say(f"I see new parts: {', '.join(new)}.")
+        if revived:
+            self._say(f"Found {', '.join(i.id for i in revived)} again.")
+        changed = changed + revived
         if changed and self._pending_call is not None:
             self._log("info", f"dropped held {self._pending_call.name}: the parts changed")
             self._pending_call = None
@@ -456,9 +539,12 @@ class Orchestrator:
                 self._handover_gate(True)
             elif self._handover_active:
                 self._handover_gate(False)  # the arm moves for something else: hand checks back on
-            if handover:
+            if handover and frame is not None and not frame.cursor.get("hand_prompted"):
                 # Only now is a hand near the arm expected: before this (the pick) the bubble
-                # gate would rightly stop the arm for it.
+                # gate would rightly stop the arm for it. Once per delivery: on a failed attempt
+                # the question that follows says what to do, so retries don't repeat this.
+                frame.cursor["hand_prompted"] = True
+                self.stack.update(frame)
                 self._say("Hold your open hand out now, palm up and still.")
             try:
                 result = await self._call_tool(name, args)
@@ -506,6 +592,7 @@ class Orchestrator:
         if frame is None or self.stack.find(frame.id) is None:
             return  # the frame went away meanwhile (reset, cancel)
         if self._verified(name, args, result, held_before):
+            self._interrupted_streak = 0
             frame.attempts = 0
             if name == "place_in_bin" and held_before:
                 # A part put away counts for sorting even when an interrupt was on top
@@ -538,9 +625,17 @@ class Orchestrator:
         if frame.kind == "SORT_KIT" and name == "pick_part" and not result.get("holding"):
             frame.cursor["current"] = None
         if interrupted:
-            self._notes.append("The last result was interrupted by a safety stop: re-check the scene before acting.")
-            self.stack.update(frame)
-            return
+            self._interrupted_streak += 1
+            if self._interrupted_streak < MAX_INTERRUPTED_STREAK:
+                self._notes.append("The last result was interrupted by a safety stop: re-check the scene before acting.")
+                self.stack.update(frame)
+                return
+            # Interrupted again and again (e.g. a hand that keeps the gate tripping): count it as
+            # a failed attempt, so the retry limit and the question apply instead of looping.
+            self._log("warn", f"{name} interrupted {self._interrupted_streak} times in a row: counting it as a failure")
+        self._interrupted_streak = 0
+        if result.get("code") == "not_found":
+            self._refresh_requested = "a part wasn't where I expected"
         if name == "park_arm" or result.get("code") in ("already_holding", "not_holding"):
             self.stack.update(frame)
             return
@@ -560,7 +655,14 @@ class Orchestrator:
 
     async def on_command(self, text: str, source: str = "text") -> dict:
         text = (text or "").strip()
-        kind, verb = classify_message(text, question_open=self.question is not None)
+        question = self.question
+        if question and text.isdigit() and 1 <= int(text) <= len(question["choices"]):
+            text = question["choices"][int(text) - 1]  # "2" picks the second choice, as in the console
+        kind, verb = classify_message(text, question_open=question is not None)
+        if question is not None and kind == MessageKind.REQUEST:
+            # §5.7: any non-control text while a question is open answers it. classify_message calls
+            # text with no letters ("?", "1") a request, which left the question open and stuck.
+            kind = MessageKind.ANSWER
         self._reply_started = time.monotonic()
         if kind == MessageKind.STOP:
             await self._user_stop()
@@ -855,6 +957,12 @@ class Orchestrator:
     def _say(self, text: str) -> None:
         if not text:
             return
+        now = time.monotonic()
+        if now - self._said.get(text, -1e9) < REPEAT_WINDOW_S:
+            self._log("info", f"not repeating: {text}")  # a loop somewhere must not make the robot nag
+            return
+        self._said = {t: ts for t, ts in self._said.items() if now - ts < REPEAT_WINDOW_S}
+        self._said[text] = now
         self._note_reply()
         self.bus.publish(EventType.CHAT, "orchestrator", {"role": "robot", "text": text, "source": None})
 

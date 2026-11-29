@@ -3,13 +3,16 @@
 The HTTP layer is thin: it validates input, publishes the user's chat line, and hands the
 work to the orchestrator through a `Bridge`. It never touches the arm.
 
-    POST /command      202  text or voice in -> classify -> orchestrator
+    POST /command      202  text or voice in -> classify -> orchestrator; returns the robot's
+                            first chat reply ("reply") if it comes within REPLY_WAIT_S
     POST /resume       202  CONTROL continue/done
     POST /estop        200  returned only after bench.stop() finished
     POST /reset        202  new task session (runs in the background)
     GET  /state             get_state() snapshot
-    GET  /stream            SSE: a snapshot, recent history, then every bus event
-    GET  /video             MJPEG (alias /video_feed)
+    GET  /stream            SSE: a snapshot, recent history, then every bus event, plus
+                            named `event: frame` messages (base64 JPEG, VIDEO_FPS);
+                            `?video=0` turns the frames off
+    GET  /video             MJPEG (alias /video_feed), kept as a fallback
     POST /debug/hand   202  mock/sim only
 
 Errors always come back as JSON: {"error": "<code>", "detail": ...}.
@@ -18,8 +21,10 @@ Errors always come back as JSON: {"error": "<code>", "detail": ...}.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -46,6 +51,7 @@ SAFETY_DIR = BENCH_ROOT / "data" / "safety"
 COMMAND_TIMEOUT_S = 2.0
 RESUME_TIMEOUT_S = 2.0
 ESTOP_TIMEOUT_S = 5.0
+REPLY_WAIT_S = 1.5  # after on_command returns, how long /command waits for a robot chat line
 
 SSE_HEARTBEAT_S = 15.0
 SSE_REPLAY = 100  # recent events re-sent after the snapshot, so a reload keeps the chat
@@ -160,14 +166,38 @@ def create_app(bridge: Bridge, bus: EventBus) -> FastAPI:
 
     @app.post("/command", status_code=202, response_model=CommandOut)
     async def command(body: CommandIn) -> CommandOut:
-        bus.publish(EventType.CHAT, "hud", {"role": "user", "text": body.text, "source": body.source})
-        result = await call_bridge("command", bridge.on_command_fn, body.text, body.source,
-                                   timeout=COMMAND_TIMEOUT_S)
+        # Subscribe before publishing, so a reply the orchestrator sends synchronously inside
+        # on_command is not missed. The reply still goes to every /stream client as usual.
+        events = bus.subscribe()
+        pending = asyncio.ensure_future(anext(events))
+        await asyncio.sleep(0)  # let the subscription register its queue
         try:
-            return CommandOut(**result)
-        except Exception as exc:
-            publish_error(f"on_command returned {result!r}")
-            raise api_error(500, "bad_bridge_reply", str(exc))
+            bus.publish(EventType.CHAT, "hud", {"role": "user", "text": body.text, "source": body.source})
+            result = await call_bridge("command", bridge.on_command_fn, body.text, body.source,
+                                       timeout=COMMAND_TIMEOUT_S)
+            try:
+                out = CommandOut(**result)
+            except Exception as exc:
+                publish_error(f"on_command returned {result!r}")
+                raise api_error(500, "bad_bridge_reply", str(exc))
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + REPLY_WAIT_S
+            while (remaining := deadline - loop.time()) > 0:
+                done, _ = await asyncio.wait({pending}, timeout=remaining)
+                if not done:
+                    break
+                event = pending.result()
+                if event.type == EventType.CHAT and event.payload.get("role") == "robot":
+                    out.reply = event.payload.get("text")
+                    break
+                pending = asyncio.ensure_future(anext(events))
+            return out
+        finally:
+            pending.cancel()
+            with suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
+                await pending
+            with suppress(Exception):
+                await events.aclose()
 
     @app.post("/resume", status_code=202, response_model=Accepted)
     async def resume() -> Accepted:
@@ -211,14 +241,38 @@ def create_app(bridge: Bridge, bus: EventBus) -> FastAPI:
             raise api_error(503, "state_unavailable", str(exc))
 
     @app.get("/stream")
-    async def stream(request: Request) -> StreamingResponse:
+    async def stream(request: Request, video: bool = True) -> StreamingResponse:
         return StreamingResponse(
-            _sse(request),
+            _sse(request, video),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
         )
 
-    async def _sse(request: Request) -> AsyncIterator[str]:
+    frame_failing = False
+
+    def video_frame() -> str | None:
+        """One `event: frame` SSE message, or None if there is no frame right now.
+
+        Frames are made per connection and never published on the bus, so they don't fill
+        the bus history or the replay, and they carry no `id:` (Last-Event-ID is untouched).
+        """
+        nonlocal frame_failing
+        try:
+            jpeg = bridge.get_frame_fn()
+            frame_failing = False
+        except Exception as exc:
+            if not frame_failing:  # report once per outage, not ten times a second
+                publish_error(f"get_frame failed: {exc!r}")
+            frame_failing = True
+            return None
+        if not jpeg:
+            return None
+        data = {"type": str(EventType.FRAME), "ts": time.time(),
+                "payload": {"jpeg_b64": base64.b64encode(jpeg).decode("ascii")}}
+        return f"event: frame\ndata: {json.dumps(data)}\n\n"
+
+    async def _sse(request: Request, video: bool) -> AsyncIterator[str]:
+        loop = asyncio.get_running_loop()
         events = bus.subscribe()
         pending = asyncio.ensure_future(anext(events))
         await asyncio.sleep(0)  # let the subscription register its queue before we snapshot
@@ -227,15 +281,28 @@ def create_app(bridge: Bridge, bus: EventBus) -> FastAPI:
             yield _sse_frame(snapshot_event())
             for event in bus.recent(SSE_REPLAY, SSE_REPLAY_TYPES):
                 yield _sse_frame(event)  # may repeat a queued event; the page dedupes by id
+            period = 1.0 / VIDEO_FPS
+            next_frame = loop.time()
+            last_sent = loop.time()
             while True:
-                done, _ = await asyncio.wait({pending}, timeout=SSE_HEARTBEAT_S)
+                now = loop.time()
+                if video and now >= next_frame:
+                    next_frame = max(next_frame + period, now)
+                    if (msg := video_frame()) is not None:
+                        yield msg
+                        last_sent = now
+                    continue
+                wait = (next_frame - now) if video else SSE_HEARTBEAT_S
+                done, _ = await asyncio.wait({pending}, timeout=wait)
                 if await request.is_disconnected():
                     break
-                if not done:
+                if done:
+                    yield _sse_frame(pending.result())
+                    last_sent = loop.time()
+                    pending = asyncio.ensure_future(anext(events))
+                elif loop.time() - last_sent >= SSE_HEARTBEAT_S:
                     yield ": ping\n\n"
-                    continue
-                yield _sse_frame(pending.result())
-                pending = asyncio.ensure_future(anext(events))
+                    last_sent = loop.time()
         finally:
             pending.cancel()
             with suppress(asyncio.CancelledError, StopAsyncIteration, Exception):

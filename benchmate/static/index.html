@@ -398,15 +398,34 @@
       let e; try { e = JSON.parse(m.data); } catch { return; }
       try { handle(e); } catch (err) { console.error("event render failed", e, err); }
     };
+    es.addEventListener("frame", (m) => {  // video frames, sent as `event: frame` on /stream
+      let e; try { e = JSON.parse(m.data); } catch { return; }
+      const b64 = e.payload && e.payload.jpeg_b64;
+      if (b64) showFrame(b64);
+    });
   }
 
-  // ---- video -----------------------------------------------------------------------------
-  function startVideo() {
+  // ---- video: base64 JPEG frames from /stream; MJPEG /video only if frames stop ------------
+  let lastFrameAt = 0, mjpegOn = false;
+  function showFrame(b64) {
     const img = $("video");
-    img.onerror = () => { img.style.visibility = "hidden"; setTimeout(startVideo, 3000); };
-    img.onload = () => { img.style.visibility = "visible"; };
+    lastFrameAt = Date.now();
+    if (mjpegOn) { mjpegOn = false; img.onerror = null; }
+    img.src = "data:image/jpeg;base64," + b64;
     img.style.visibility = "visible";
+  }
+  function startMjpeg() {
+    const img = $("video");
+    mjpegOn = true;
+    img.onerror = () => { img.style.visibility = "hidden"; if (mjpegOn) setTimeout(startMjpeg, 3000); };
+    img.onload = () => { img.style.visibility = "visible"; };
     img.src = "/video?t=" + Date.now();
+  }
+  function startVideo() {
+    $("video").style.visibility = "hidden";
+    setInterval(() => {  // no SSE frame for 3 s: show the MJPEG fallback
+      if (!mjpegOn && Date.now() - lastFrameAt > 3000) startMjpeg();
+    }, 1000);
   }
 
   // ---- controls --------------------------------------------------------------------------

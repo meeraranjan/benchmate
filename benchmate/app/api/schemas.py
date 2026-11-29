@@ -29,6 +29,7 @@ class CommandOut(BaseModel):
     accepted: bool = True
     kind: str  # a MessageKind value
     verb: str | None = None
+    reply: str | None = None  # the robot's first chat line for this message, if quick enough
 
 
 class Accepted(BaseModel):

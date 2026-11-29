@@ -1,0 +1,789 @@
+"""The orchestrator: phases, message routing and the main loop (AGENTS.md §5.7, §5.8).
+
+- One skill call at a time, under `bench_lock`, through `_run_skill`. A running skill is
+  never cancelled; STOP and safety pause it through the motion gate.
+- STOP / CONTROL messages are handled here in code, without the planner, in well under 0.5 s.
+  Requests and answers go to the planner's inbox and are handled on the next turn.
+- Steps that need no judgement are done in code, not by the model: placing a just-picked
+  part in its bin (the fast path), handing over a held part for DELIVER_PART, completing a
+  delivery, finishing SORT_KIT. That keeps model calls (and spend) down.
+- The planner is called only when something changed (a result, a message, a new frame),
+  never on an idle tick.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import time
+import traceback
+from collections import deque
+
+from app.contracts import KIND_TO_BIN, EventBus, EventType, MessageKind, Phase, TaskFrame, classify_message
+from app.planner import APP_TOOLS, PlannerContext, PlannerError, ToolCall, encode_scene
+from skills import tools as skill_tools
+from skills.results import CODES
+
+ACTIVE = (Phase.SORTING, Phase.ASSISTING)
+VERBS = {"pick_part": "pick up", "place_in_bin": "put away", "deliver_to_hand": "hand over",
+         "park_arm": "park", "hold_board": "hold the board", "set_down": "set down the board"}
+PUSHABLE = ("DELIVER_PART", "HOLD_BOARD", "CUSTOM")
+MAX_NO_PROGRESS_TURNS = 4
+_question_ids = itertools.count(1)
+
+
+class Orchestrator:
+    def __init__(self, bench, bus: EventBus, stack, world, safety, planner, settings: dict) -> None:
+        self.bench = bench
+        self.bus = bus
+        self.stack = stack
+        self.world = world
+        self.safety = safety
+        self.planner = planner
+        self.settings = settings
+        self.kind_to_bin = dict(settings.get("kinds") or KIND_TO_BIN)
+        budget = settings.get("budget", {})
+        self.image_max_px = int(budget.get("image_max_px", 768))
+        self.image_quality = int(budget.get("image_quality", 70))
+        self.max_errors = int(budget.get("max_consecutive_errors", 3))
+        self.tick = 0.5  # seconds between idle checks (no model call happens on a tick)
+
+        self.phase = Phase.IDLE
+        self.bench_lock = asyncio.Lock()
+        self.inbox: list[dict] = []
+        self.question: dict | None = None
+        self.recent: deque[dict] = deque(maxlen=6)
+        self.contract = {"agreed": False, "robot_scope": "", "human_scope": "", "hooks": []}
+        self.pause_count = 0
+        self.metrics = {"parts_sorted": 0, "tasks_done": 0}
+        self._reply_samples: list[int] = []
+        self._reply_started: float | None = None
+        self._wake = asyncio.Event()
+        self._dirty = False
+        self._need_turn0 = True
+        self._need_contract = False
+        self._user_goal = ""
+        self._phase_before_pause: Phase | None = None
+        self._phase_before_question: Phase | None = None
+        self._notes: list[str] = []
+        self._planner_errors = 0
+        self._no_progress_turns = 0
+        self._trips_at_reconcile = 0
+        self._revision = 0
+        self._revision_ts = 0.0
+        self._skill_running: str | None = None
+        self._pending_call: ToolCall | None = None  # a step decided in code, run on the next loop pass
+        self._stopping = False
+
+    # ==== the main loop ====================================================================
+
+    async def run(self) -> None:
+        self._set_phase(Phase.NEGOTIATING, "startup")
+        while not self._stopping:
+            try:
+                await self._step()
+            except Exception as error:  # the loop must survive anything
+                self._log("error", f"loop: {type(error).__name__}: {error}\n{traceback.format_exc(limit=4)}")
+                await asyncio.sleep(1.0)
+
+    def stop_loop(self) -> None:
+        self._stopping = True
+        self._wake.set()
+
+    async def _step(self) -> None:
+        await self._refresh_revision()
+        if self.phase == Phase.NEGOTIATING:
+            if self._need_turn0:
+                await self._turn_zero()
+            elif self._need_contract:
+                await self._propose_contract()
+            else:
+                await self._idle()
+            return
+        if self.phase == Phase.DONE and self.inbox:
+            self._set_phase(Phase.SORTING, "new request")
+        if self.phase not in ACTIVE or not self.safety.state.motion_allowed:
+            await self._idle()
+            return
+        if self.world.needs_reconcile:
+            await self._reconcile()
+        self._sync_phase()
+        frame = self.stack.top()
+        if frame is None and not self.inbox:
+            self._set_phase(Phase.DONE, "nothing left to do")
+            return
+        if frame is not None and frame.kind == "SORT_KIT" and not self.inbox and self._sort_complete():
+            self._pop("done")
+            self._say("All sorted.")
+            return
+        if frame is not None and frame.status == "waiting_user":
+            await self._idle()
+            return
+        call, self._pending_call = self._pending_call, None
+        if call is None and frame is not None:
+            call = self._code_step(frame)
+        if call is not None:
+            await self._execute([call])
+            return
+        if not self._dirty:
+            await self._idle()
+            return
+        await self._planner_turn()
+
+    async def _idle(self) -> None:
+        try:
+            await asyncio.wait_for(self._wake.wait(), self.tick)
+        except asyncio.TimeoutError:
+            pass
+        self._wake.clear()
+
+    def _poke(self) -> None:
+        self._dirty = True
+        self._wake.set()
+
+    # ==== turn 0: inventory and the work split =============================================
+
+    async def _turn_zero(self) -> None:
+        self._need_turn0 = False
+        jpeg = await self._scene_jpeg()
+        try:
+            detections = await self.planner.detect_items(jpeg)
+        except PlannerError as error:
+            self._log("warn", f"turn 0 detect_items: {error}")
+            self._say("I couldn't look at the table, so my inventory is empty.")
+            detections = []
+        self.world.init_from_detections(detections)
+        self._recount()
+        await self._propose_contract(jpeg)
+
+    async def _propose_contract(self, jpeg: bytes | None = None) -> None:
+        self._need_contract = False
+        items = self.world.items()
+        if jpeg is None and self.planner.needs_image and not items:
+            jpeg = await self._scene_jpeg()
+        self.contract = await self.planner.propose_contract(jpeg, items, self._user_goal)
+        self.contract["agreed"] = False
+        self.bus.publish(EventType.CONTRACT, "orchestrator", dict(self.contract))
+        listing = ", ".join(i.id for i in items) or "no parts"
+        me, you = (str(self.contract[k]).strip().rstrip(".") for k in ("robot_scope", "human_scope"))
+        self._say(f"I see {listing}. Proposed split. Me: {me}. You: {you}. Press Agree & Start when ready.")
+
+    def _agree(self) -> None:
+        if self.phase != Phase.NEGOTIATING:
+            self._say("We've already agreed the split.")
+            return
+        self.contract["agreed"] = True
+        self.bus.publish(EventType.CONTRACT, "orchestrator", dict(self.contract))
+        total = len(self.world.items("unsorted"))
+        self.stack.clear()
+        self.stack.push(TaskFrame("SORT_KIT", cursor={"done": 0, "total": total, "current": None}))
+        self._set_phase(Phase.SORTING, "agreed")
+        self._say(f"Starting: {total} part{'s' if total != 1 else ''} to sort.")
+        self._poke()
+
+    # ==== reconcile (§5.8 "reconcile first") ================================================
+
+    async def _reconcile(self) -> None:
+        self.world.needs_reconcile = False  # one attempt per trip, even if it fails
+        jpeg = await self._scene_jpeg()
+        try:
+            detections = await self.planner.detect_items(jpeg)
+        except PlannerError as error:
+            self._log("warn", f"reconcile skipped: {error}")
+            return
+        trips = self.safety.state.trips
+        hand = trips != self._trips_at_reconcile
+        self._trips_at_reconcile = trips
+        changed = self.world.reconcile(detections, hand_trip_since_last=hand)
+        taken = [i.id for i in changed if i.status == "taken_by_human"]
+        if taken:
+            self._say(f"I see you took {', '.join(taken)}.")
+        self._recount()
+        self._poke()
+
+    # ==== planner turns ====================================================================
+
+    async def _planner_turn(self) -> None:
+        ctx = await self._context()
+        given = list(ctx.inbox)  # exactly what the planner sees; later messages wait for the next turn
+        self._dirty = False
+        try:
+            calls = await self.planner.turn(ctx)
+        except PlannerError as error:
+            self._planner_errors += 1
+            self._log("error", f"planner turn failed ({self._planner_errors}/{self.max_errors}): {error}")
+            if self._planner_errors >= self.max_errors:
+                self._planner_errors = 0
+                self._open_question("The planner isn't answering. Try again?", ["try again"])
+            else:
+                await asyncio.sleep(min(2.0 ** self._planner_errors, 8.0))
+                self._dirty = True
+            return
+        self._planner_errors = 0
+        self.inbox = [m for m in self.inbox if m not in given]
+        if given:
+            self._no_progress_turns = 0
+        self._log("info", "plan: " + (", ".join(f"{c.name}{' (rejected: ' + c.error + ')' if c.error else ''}" for c in calls) or "nothing"))
+        progressed = await self._execute(calls)
+        self._no_progress_turns = 0 if progressed else self._no_progress_turns + 1
+        if self._no_progress_turns >= MAX_NO_PROGRESS_TURNS:
+            self._no_progress_turns = 0
+            self._open_question("I'm not sure what to do next. What should I do?", ["try again", "park the arm"])
+
+    async def _execute(self, calls: list[ToolCall]) -> bool:
+        """Run app tools, then at most one motion call. Returns True if anything changed."""
+        progressed = False
+        for call in calls:
+            if call.error:
+                self._reject(call, call.error)
+                continue
+            if call.name in APP_TOOLS:
+                progressed |= self._app_tool(call)
+                continue
+            if self.question is not None:
+                self._reject(call, "skipped: a question is open")
+                continue
+            if self.phase not in ACTIVE or not self.safety.state.motion_allowed:
+                self._reject(call, "skipped: motion is held")
+                continue
+            problem = self._validate(call)
+            if problem:
+                self._reject(call, problem)
+                continue
+            await self._run_skill(call)
+            progressed = True
+        return progressed
+
+    def _app_tool(self, call: ToolCall) -> bool:
+        args = call.args
+        if call.name == "say":
+            self._say(str(args.get("text", ""))[:200])
+            return False
+        if call.name == "push_task":
+            kind = args.get("kind")
+            if kind not in PUSHABLE:
+                self._reject(call, f"push_task kind must be one of {PUSHABLE}")
+                return False
+            frame_args = dict(args.get("args") or {})
+            if kind == "DELIVER_PART" and frame_args.get("kind") not in self.kind_to_bin:
+                self._reject(call, f"DELIVER_PART needs args.kind, one of {sorted(self.kind_to_bin)}")
+                return False
+            frame = self.stack.push(TaskFrame(kind, frame_args, str(args.get("source_text", ""))))
+            self._sync_phase()
+            self._log("info", f"pushed {frame.label()}")
+            self._dirty = True
+            return True
+        if call.name == "complete_task":
+            top = self.stack.top()
+            frame_id = args.get("frame_id") or (top.id if top else None)
+            outcome = args.get("outcome", "done")
+            if top is None or top.id != frame_id:
+                self._reject(call, "only the top frame can be completed")
+                return False
+            if top.kind == "SORT_KIT" and self.world.items("unsorted"):
+                self._reject(call, "SORT_KIT still has unsorted parts")
+                return False
+            if outcome not in ("done", "failed"):
+                outcome = "done"
+            self._pop(outcome)
+            return True
+        if call.name == "ask_user":
+            choices = [str(c) for c in (args.get("choices") or [])][:4]
+            self._open_question(str(args.get("question", "What should I do?")), choices)
+            return True
+        if call.name == "update_item":
+            try:
+                self.world.set_status(str(args.get("id")), str(args.get("status")), str(args.get("reason", "planner correction")))
+            except (KeyError, ValueError) as error:
+                self._reject(call, str(error))
+                return False
+            self._recount()
+            self._dirty = True
+            return True
+        return False
+
+    def _validate(self, call: ToolCall) -> str | None:
+        args = call.args
+        if call.name in ("pick_part", "deliver_to_hand") and args.get("target") is not None:
+            label = args.get("label")
+            item = self.world.get(label) if label else None
+            if item is None:
+                return "label must be an inventory id (e.g. motor_01)"
+            if item.status in ("handed_to_human", "taken_by_human", "held_by_gripper"):
+                return f"{label} is {item.status}"
+            top = self.stack.top()
+            wanted = top.args.get("kind") if top is not None and top.kind == "DELIVER_PART" else None
+            if call.name == "deliver_to_hand" and wanted and item.kind != wanted:
+                return f"{label} is a {item.kind}, but the person asked for a {wanted}"
+        if call.name == "pick_part" and args.get("target") is None:
+            return "pick_part needs a target"
+        if call.name == "place_in_bin" and args.get("bin") not in self.bench.bins():
+            return f"unknown bin {args.get('bin')!r}; bins are {self.bench.bins()}"
+        return None
+
+    def _reject(self, call: ToolCall, why: str) -> None:
+        self._log("warn", f"rejected {call.name}: {why}")
+        self.recent.append({"tool": call.name, "args": call.args, "success": False, "code": "error",
+                            "message": f"Rejected: {why}.", "holding": self._holding(), "retry_helps": False,
+                            "interrupted": False})
+
+    # ==== steps done in code ===============================================================
+
+    def _code_step(self, frame: TaskFrame) -> ToolCall | None:
+        held = self._holding()
+        held_kind = self._kind_of(held) if held else None
+        if frame.kind == "SORT_KIT":
+            # Fast path: a picked part goes straight to its bin, no model call. Waiting
+            # messages go first: one may be a request for this very part.
+            if held_kind and not self.inbox and self.question is None:
+                return ToolCall("place_in_bin", {"bin": self.kind_to_bin[held_kind]})
+            return None
+        if frame.kind == "DELIVER_PART" and held:
+            if held_kind == frame.args.get("kind"):
+                return ToolCall("deliver_to_hand", {"label": held})  # hand over what we hold
+            if held_kind:
+                return ToolCall("place_in_bin", {"bin": self.kind_to_bin[held_kind]})  # clear the gripper first
+            return None
+        if frame.kind == "HOLD_BOARD":
+            if frame.cursor.get("releasing"):
+                if hasattr(self.bench, "set_down"):
+                    return ToolCall("set_down", {})
+                self.safety.set_handover(False)
+                self._pop("done")
+                return None
+            if not hasattr(self.bench, "hold_board"):
+                self._say("I can't hold boards yet.")
+                self._pop("failed")
+                return None
+            if held_kind:
+                return ToolCall("place_in_bin", {"bin": self.kind_to_bin[held_kind]})
+            return ToolCall("hold_board", {"tilt_deg": frame.args.get("tilt_deg", 45)})
+        return None
+
+    # ==== the one way a skill runs =========================================================
+
+    async def _run_skill(self, call: ToolCall) -> dict:
+        name, args = call.name, dict(call.args)
+        frame = self.stack.top()
+        held_before = self._holding()
+        if frame is not None and frame.kind == "SORT_KIT" and name == "pick_part":
+            frame.cursor["current"] = args.get("label")
+            self.stack.update(frame)
+        trips_before, pauses_before = self.safety.state.trips, self.pause_count
+        self._note_reply()
+        self.bus.publish(EventType.SKILL, "orchestrator", {"phase": "start", "tool": name, "args": args, "result": None, "ms": None})
+        start = time.monotonic()
+        handover = name in ("deliver_to_hand", "hold_board", "set_down")
+        async with self.bench_lock:
+            self._skill_running = name
+            if handover:
+                self.safety.set_handover(True)
+            try:
+                result = await self._call_tool(name, args)
+            except Exception as error:  # skills shouldn't raise; if one does, it's a failed step
+                result = {"success": False, "code": "error", "message": f"{name} raised {type(error).__name__}: {error}",
+                          "holding": self._holding(), "retry_helps": False}
+            finally:
+                self._skill_running = None
+                if name == "deliver_to_hand":
+                    self.safety.set_handover(False)  # hands allowed in the handoff zone only during the call
+            if name == "hold_board" and not result.get("success"):
+                self.safety.set_handover(False)  # a held board keeps it on until "done"
+        ms = round((time.monotonic() - start) * 1000)
+        interrupted = self.safety.state.trips != trips_before or self.pause_count != pauses_before
+        self.bus.publish(EventType.SKILL, "orchestrator", {"phase": "result", "tool": name, "args": args, "result": result,
+                                                           "ms": ms, "interrupted": interrupted})
+        self._log("info", f"{name} {args.get('label') or args.get('bin') or ''} -> {result.get('code')} ({ms / 1000:.1f} s)"
+                  f"{' INTERRUPTED' if interrupted else ''}")
+        if name not in ("get_state",):
+            self.world.apply_skill_result(name, args, result)
+        self.recent.append({"tool": name, "args": args, **result, "interrupted": interrupted})
+        self._after_result(frame, name, args, result, interrupted, held_before)
+        self._dirty = True
+        return result
+
+    async def _call_tool(self, name: str, args: dict) -> dict:
+        if name == "hold_board":
+            return (await self.bench.hold_board(args.get("tilt_deg", 45))).to_agent()
+        if name == "set_down":
+            return (await self.bench.set_down()).to_agent()
+        return await skill_tools.call(self.bench, name, args)
+
+    def _verified(self, name: str, args: dict, result: dict, held_before: str | None) -> bool:
+        if not result.get("success"):
+            return False
+        if name == "pick_part":
+            return result.get("holding") == args.get("label")
+        if name == "place_in_bin":
+            in_bin = (result.get("part") or {}).get("in_bin")
+            kind = self._kind_of(held_before) if held_before else None
+            return in_bin == (self.kind_to_bin.get(kind) if kind else args.get("bin"))
+        return True
+
+    def _after_result(self, frame: TaskFrame | None, name: str, args: dict, result: dict, interrupted: bool,
+                      held_before: str | None) -> None:
+        if frame is None or self.stack.find(frame.id) is None:
+            return  # the frame went away meanwhile (reset, cancel)
+        if self._verified(name, args, result, held_before):
+            frame.attempts = 0
+            if name == "place_in_bin" and held_before:
+                # A part put away counts for sorting even when an interrupt was on top
+                # (e.g. clearing the gripper before a delivery).
+                sort = self._sort_frame()
+                if sort is not None:
+                    sort.cursor["done"] = sort.cursor.get("done", 0) + 1
+                    if sort.cursor.get("current") == held_before:
+                        sort.cursor["current"] = None
+                    if sort is not frame:
+                        self.stack.update(sort)
+                self.metrics["parts_sorted"] += 1
+            if frame.kind == "DELIVER_PART" and name == "deliver_to_hand":
+                self.stack.update(frame)
+                self._pop("done")
+                self._say("Here you go.")
+                self._recount()
+                return
+            elif frame.kind == "HOLD_BOARD" and name == "hold_board":
+                frame.status = "waiting_user"
+                self._say("Holding it. Say done when you're finished.")
+            elif frame.kind == "HOLD_BOARD" and name == "set_down":
+                self.safety.set_handover(False)
+                self._pop("done")
+                return
+            self.stack.update(frame)
+            self._recount()
+            return
+        if frame.kind == "SORT_KIT" and name == "pick_part" and not result.get("holding"):
+            frame.cursor["current"] = None
+        if interrupted:
+            self._notes.append("The last result was interrupted by a safety stop: re-check the scene before acting.")
+            self.stack.update(frame)
+            return
+        if name == "park_arm" or result.get("code") in ("already_holding", "not_holding"):
+            self.stack.update(frame)
+            return
+        frame.attempts += 1
+        self.stack.update(frame)
+        if result.get("retry_helps") and frame.attempts < 2:
+            return  # the next turn retries once
+        label = args.get("label") or result.get("holding") or "that part"
+        why = CODES.get(result.get("code", "error"), "it failed")
+        if result.get("code") == "no_hand" and result.get("holding"):
+            choices = ["ready, my hand is open", "put it in the bin"]
+        else:
+            choices = ["try again", "skip this part"]
+        self._open_question(f"I couldn't {VERBS.get(name, name)} {label}: {why}. What should I do?", choices, {"item": args.get("label")})
+
+    # ==== commands (§5.7): code only ========================================================
+
+    async def on_command(self, text: str, source: str = "text") -> dict:
+        text = (text or "").strip()
+        kind, verb = classify_message(text, question_open=self.question is not None)
+        self._reply_started = time.monotonic()
+        if kind == MessageKind.STOP:
+            await self._user_stop()
+        elif kind == MessageKind.CONTROL:
+            await self._control(verb)
+        elif kind == MessageKind.ANSWER:
+            self._resolve_question(text, source)
+        else:
+            self._request(text, source)
+        return {"accepted": True, "kind": str(kind), "verb": verb}
+
+    async def _user_stop(self) -> None:
+        if self.phase == Phase.ESTOPPED:
+            self._say("Emergency-stopped. Say continue or reset.")
+            return
+        await self.bench.hold_motion("user")
+        self.safety.state.user_paused = True
+        self.pause_count += 1
+        if self.phase != Phase.PAUSED:
+            self._phase_before_pause = self.phase
+            self._set_phase(Phase.PAUSED, "user said stop")
+        self._say("Stopped. Say continue when ready.")
+
+    async def _control(self, verb: str | None) -> None:
+        if verb == "continue":
+            self._continue()
+        elif verb == "done":
+            self._done()
+        elif verb == "cancel":
+            self._cancel()
+        elif verb == "agree":
+            self._agree()
+
+    def _continue(self) -> None:
+        if self.phase == Phase.ESTOPPED:
+            self.safety.state.estop = False
+            self.bus.publish(EventType.SAFETY, "orchestrator", {"state": "estop_cleared", "reason": "continue", "snapshot_jpeg": None})
+        elif self.phase != Phase.PAUSED:
+            self._say("I'm not paused." if self.phase in ACTIVE else "Nothing to continue.")
+            return
+        self.safety.state.user_paused = False
+        if self.safety.state.motion_allowed:
+            self.bench.release_motion()
+        else:
+            self._say("Waiting for the hand to leave the work area.")
+        self._set_phase(self._phase_before_pause or Phase.SORTING, "continue")
+        self._phase_before_pause = None
+        self._sync_phase()
+        self._say("Continuing.")
+        self._poke()
+
+    def _done(self) -> None:
+        top = self.stack.top()
+        if top is None or top.status != "waiting_user":
+            self._say("Nothing to finish.")
+            return
+        if top.kind == "HOLD_BOARD":
+            top.status = "active"
+            top.cursor["releasing"] = True
+            self.stack.update(top)
+            self._say("Setting it down.")
+        else:
+            self._pop("done")
+        self._poke()
+
+    def _cancel(self) -> None:
+        frame = self.stack.top_interrupt()
+        if self.question is not None:
+            self._close_question()
+        if frame is None:
+            self._say("Nothing to cancel.")
+            return
+        if frame.kind == "HOLD_BOARD":
+            self.safety.set_handover(False)
+        self._pop("cancelled")
+        self._say(f"Cancelled {frame.label()}.")
+        self._poke()
+
+    def _request(self, text: str, source: str) -> None:
+        if self.phase in (Phase.IDLE, Phase.NEGOTIATING):
+            self._user_goal = text
+            self._need_contract = True
+            self._say("Let me propose a split.")
+            self._wake.set()
+            return
+        self.inbox.append({"text": text, "source": source})
+        self._say("On it after this move." if self._skill_running else "On it.")
+        self._poke()
+
+    async def on_resume(self) -> None:
+        top = self.stack.top()
+        if top is not None and top.status == "waiting_user":
+            self._done()
+        else:
+            self._continue()
+
+    async def on_estop(self) -> None:
+        await self.bench.hold_motion("estop")  # returns after bench.stop()
+        self.safety.state.estop = True
+        if self.phase not in (Phase.PAUSED, Phase.ESTOPPED):
+            self._phase_before_pause = self.phase
+        self._set_phase(Phase.ESTOPPED, "emergency stop")
+        self.bus.publish(EventType.SAFETY, "orchestrator", {"state": "estop", "reason": "emergency stop", "snapshot_jpeg": None})
+
+    async def on_reset(self) -> None:
+        self.stack.clear()
+        self.inbox.clear()
+        if self.question is not None:
+            self._close_question()
+        self.recent.clear()
+        self._notes.clear()
+        self.contract = {"agreed": False, "robot_scope": "", "human_scope": "", "hooks": []}
+        self.metrics = {"parts_sorted": 0, "tasks_done": 0}
+        state = self.safety.state
+        if state.estop:
+            self.bus.publish(EventType.SAFETY, "orchestrator", {"state": "estop_cleared", "reason": "reset", "snapshot_jpeg": None})
+        state.estop = state.user_paused = False
+        self.safety.set_handover(False)
+        if state.motion_allowed:
+            self.bench.release_motion()
+        self._phase_before_pause = self._phase_before_question = None
+        self._user_goal = ""
+        self._need_turn0 = True
+        self._dirty = False
+        self._set_phase(Phase.NEGOTIATING, "reset")
+        self._wake.set()
+
+    # ==== questions ========================================================================
+
+    def _open_question(self, text: str, choices: list[str], context: dict | None = None) -> None:
+        if self.question is not None:
+            self._close_question()
+        self.question = {"id": f"q{next(_question_ids)}", "text": text, "choices": choices, "context": context or {}}
+        self.bus.publish(EventType.QUESTION, "orchestrator", {"id": self.question["id"], "text": text, "choices": choices})
+        self._say(text)
+        if self.phase in (Phase.PAUSED, Phase.ESTOPPED):
+            self._phase_before_question = self._phase_before_pause
+            self._phase_before_pause = Phase.AWAITING_USER
+        elif self.phase != Phase.AWAITING_USER:
+            self._phase_before_question = self.phase
+            self._set_phase(Phase.AWAITING_USER, "question open")
+
+    def _close_question(self) -> dict | None:
+        question, self.question = self.question, None
+        if question is None:
+            return None
+        self.bus.publish(EventType.QUESTION, "orchestrator", {"id": question["id"], "resolved": True})
+        back = self._phase_before_question or Phase.SORTING
+        if self.phase == Phase.AWAITING_USER:
+            self._set_phase(back, "question answered")
+            self._sync_phase()
+        elif self._phase_before_pause == Phase.AWAITING_USER:
+            self._phase_before_pause = back
+        self._phase_before_question = None
+        return question
+
+    def _resolve_question(self, text: str, source: str) -> None:
+        question = self._close_question()
+        if question is None:
+            self._request(text, source)
+            return
+        top = self.stack.top()
+        if top is not None and top.attempts:
+            top.attempts = 0
+            self.stack.update(top)
+        if "park" in text.lower():
+            self._pending_call = ToolCall("park_arm", {})
+            self._say("Parking the arm.")
+            self._poke()
+            return
+        self.inbox.append({"text": text, "source": source, "answer_to": question["text"], "context": question["context"]})
+        self._say("Got it.")
+        self._poke()
+
+    # ==== helpers ==========================================================================
+
+    def _pop(self, status: str) -> TaskFrame | None:
+        frame = self.stack.pop(status)
+        if frame is not None and status == "done":
+            self.metrics["tasks_done"] += 1
+        self._sync_phase()
+        self._dirty = True
+        return frame
+
+    def _sync_phase(self) -> None:
+        if self.phase not in ACTIVE:
+            return
+        top = self.stack.top()
+        want = Phase.SORTING if top is None or top.kind == "SORT_KIT" else Phase.ASSISTING
+        self._set_phase(want, f"top frame {top.label() if top else 'none'}")
+
+    def _set_phase(self, to: Phase, reason: str) -> None:
+        if to == self.phase:
+            return
+        self.bus.publish(EventType.PHASE, "orchestrator", {"from": str(self.phase), "to": str(to), "reason": reason})
+        self.phase = to
+
+    def _sort_complete(self) -> bool:
+        return not self.world.items("unsorted") and self._holding() is None
+
+    def _sort_frame(self) -> TaskFrame | None:
+        return next((f for f in self.stack.frames() if f.kind == "SORT_KIT"), None)
+
+    def _recount(self) -> None:
+        """SORT_KIT total = parts sorted so far + parts still to sort (taken or handed ones drop out)."""
+        frame = self._sort_frame()
+        if frame is None:
+            return
+        current = frame.cursor.get("current")
+        held = self.world.get(current) if current else None
+        in_hand = 1 if held is not None and held.status == "held_by_gripper" else 0
+        total = frame.cursor.get("done", 0) + len(self.world.items("unsorted")) + in_hand
+        if frame.cursor.get("total") != total:
+            frame.cursor["total"] = total
+            self.stack.update(frame)
+
+    def _holding(self) -> str | None:
+        return getattr(self.bench, "held_label", None) if getattr(self.bench, "holding", False) else None
+
+    def _kind_of(self, label: str | None) -> str | None:
+        if not label:
+            return None
+        item = self.world.get(label)
+        kind = item.kind if item is not None else label.split("_", 1)[0]
+        return kind if kind in self.kind_to_bin else None
+
+    async def _context(self) -> PlannerContext:
+        frames = self.stack.frames()
+        notes, self._notes = self._notes, []
+        return PlannerContext(
+            phase=str(self.phase),
+            top=frames[0].to_dict() if frames else None,
+            paused=[f.to_dict() for f in frames[1:]],
+            inventory=[{"id": i.id, "kind": i.kind, "status": i.status, "box_2d": i.box_2d} for i in self.world.items()],
+            holding=self._holding(),
+            bins=self.bench.bins(),
+            recent=list(self.recent),
+            inbox=list(self.inbox),
+            question=self.question,
+            notes=notes,
+            scene_jpeg=await self._scene_jpeg() if self.planner.needs_image else None,
+        )
+
+    async def _scene_jpeg(self) -> bytes | None:
+        if not self.planner.needs_image:
+            return None
+        try:
+            frame = await self.bench.scene_frame()
+            return await asyncio.to_thread(encode_scene, frame, self.image_max_px, self.image_quality)
+        except Exception as error:
+            self._log("warn", f"scene frame: {error}")
+            return None
+
+    async def _refresh_revision(self) -> None:
+        now = time.monotonic()
+        if now - self._revision_ts < 1.0 or not hasattr(self.bench, "revision"):
+            return
+        self._revision_ts = now
+        try:
+            self._revision = int(await self.bench.revision())
+        except Exception:
+            pass
+
+    def _say(self, text: str) -> None:
+        if not text:
+            return
+        self._note_reply()
+        self.bus.publish(EventType.CHAT, "orchestrator", {"role": "robot", "text": text, "source": None})
+
+    def _note_reply(self) -> None:
+        if self._reply_started is None:
+            return
+        ms = round((time.monotonic() - self._reply_started) * 1000)
+        self._reply_started = None
+        self._reply_samples = (self._reply_samples + [ms])[-50:]
+        self.bus.publish(EventType.METRIC, "orchestrator", {"name": "reply_ms", "value": ms})
+
+    def _log(self, level: str, text: str) -> None:
+        self.bus.publish(EventType.LOG, "orchestrator", {"level": level, "text": text})
+
+    # ==== the HUD snapshot (§5.10) ==========================================================
+
+    def get_state(self) -> dict:
+        budget = getattr(self.planner, "budget", None)
+        samples = self._reply_samples
+        logs = [f"{time.strftime('%H:%M:%S', time.localtime(e.ts))} {e.payload.get('text', '')}"
+                for e in self.bus.recent(20, {EventType.LOG})]
+        return {
+            "phase": str(self.phase),
+            "rua_revision": self._revision,
+            "latency_ms": self.planner.last_ms,
+            "safety": self.safety.state.to_dict(),
+            "contract": dict(self.contract),
+            "task_stack": [f.to_dict() for f in self.stack.frames()],
+            "inventory": [i.to_dict() for i in self.world.items()],
+            "holding": self._holding(),
+            "question": {k: self.question[k] for k in ("id", "text", "choices")} if self.question else None,
+            "metrics": {
+                "parts_sorted": self.metrics["parts_sorted"],
+                "tasks_done": self.metrics["tasks_done"],
+                "safety_trips": self.safety.state.trips,
+                "reply_ms_last": samples[-1] if samples else None,
+                "reply_ms_avg": round(sum(samples) / len(samples)) if samples else None,
+                "model_calls": self.planner.calls,
+                "est_cost_usd": round(budget.session_usd, 4) if budget else 0.0,
+            },
+            "logs": logs,
+        }

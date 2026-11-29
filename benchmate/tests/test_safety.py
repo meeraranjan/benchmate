@@ -1,30 +1,32 @@
-"""Fast tests for the safety gate (W2), no robot, no camera, no MediaPipe.
+"""Fast tests for the safety gate (W2): no robot, no camera, no MediaPipe.
 
-`inject()` drives the trip/clear path directly, so these never need a hand model. The one
-geometry test feeds pixels through a fixed homography to check the zone maths. We build against
-the interfaces W2 depends on but does not own:
+`inject()` drives the trip/clear path directly. The geometry tests feed table-mm hand positions
+through a fixed pixel<->mm homography (the webcam demo's), so they exercise the real
+pixel -> mm -> bubble path. We build against interfaces W2 uses but does not own:
 
-- the robot's motion gate (AGENTS.md 5.3): `MockBenchMate` does not carry it yet (W1 is adding
-  it), so `GatedMockBench` layers the four methods on, keeping the mock's synthetic scene frame.
+- the robot's motion gate (AGENTS.md 5.3) and a **moving** `state()["tool_mm"]`: `MovingMockBench`
+  layers those onto `MockBenchMate`, keeping its synthetic scene frame. Its state() can also be
+  made to fail or hang, to check the fixed-zone fallback.
 - WorldState (AGENTS.md 5.12): only `needs_reconcile` and `annotate()` are used, faked here.
 """
 
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
 from app.contracts import EventBus, EventType
-from app.safety import SafetyGate, _demo_homography
-from skills import scene_map as sm
+from app.safety import SafetyGate, _demo_homography, _mm_to_px
 from stubs.mock_robot import MockBenchMate
 
 ZONES = json.loads((Path(__file__).resolve().parents[1] / "config" / "zones.json").read_text())
+FRAME = np.zeros((480, 640, 3), np.uint8)
 
 
-class GatedMockBench(MockBenchMate):
-    """MockBenchMate plus W1's motion gate (AGENTS.md 5.3), so holds/releases are observable."""
+class MovingMockBench(MockBenchMate):
+    """MockBenchMate plus W1's motion gate, with a tool position the test can move."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -32,6 +34,18 @@ class GatedMockBench(MockBenchMate):
         self._gate.set()
         self.hold_reasons: list[str] = []
         self.release_count = 0
+        self.tool_mm = [300, 0, 80]
+        self.state_error: Exception | None = None   # raise this from state()
+        self.state_delay = 0.0                       # or answer this slowly
+        self.state_calls = 0
+
+    async def state(self) -> dict:
+        self.state_calls += 1
+        if self.state_delay:
+            await asyncio.sleep(self.state_delay)
+        if self.state_error is not None:
+            raise self.state_error
+        return {**await super().state(), "tool_mm": list(self.tool_mm)}
 
     async def hold_motion(self, reason: str):
         self._gate.clear()
@@ -56,17 +70,26 @@ class FakeWorld:
         self.annotate_calls += 1
 
 
-def make_gate(tmp_path=None, **settings):
-    bench, bus, world = GatedMockBench(), EventBus(), FakeWorld()
-    base = {"safety": {"fps": 50, "trip_frames": 1, "clear_seconds": 0.0}}
+def make_gate(tmp_path=None, **safety):
+    bench, bus, world = MovingMockBench(), EventBus(), FakeWorld()
+    base = {"scene_map_path": "",
+            "safety": {"fps": 50, "trip_frames": 1, "clear_seconds": 0.0, "state_hz": 50,
+                       "state_timeout_s": 0.05, "state_stale_s": 0.3, **safety}}
     if tmp_path is not None:
         base["safety_dir"] = str(tmp_path / "safety")
-    base.update(settings)
-    return SafetyGate(bench, bus, world, ZONES, base), bench, bus, world
+    gate = SafetyGate(bench, bus, world, ZONES, base)
+    gate._fixed_H = _demo_homography(FRAME.shape)   # markerless pixel<->mm mapping
+    return gate, bench, bus, world
+
+
+def hand_at(gate, x_mm, y_mm, spread_mm=30):
+    """A fake hand: 21 landmark pixels in a small cluster around (x_mm, y_mm) on the table."""
+    offsets = np.array([(dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)] * 3)[:21] * spread_mm
+    return _mm_to_px(gate._fixed_H, np.array([x_mm, y_mm]) + offsets)
 
 
 def safety_events(bus: EventBus):
-    return [e for e in bus.recent(types={EventType.SAFETY})]
+    return list(bus.recent(types={EventType.SAFETY}))
 
 
 # ---- inject(): the fast testing path -----------------------------------------------------
@@ -144,6 +167,8 @@ async def test_latest_jpeg_returns_annotated_jpeg(tmp_path):
     runner = asyncio.create_task(gate.run())   # bench source -> MockBenchMate.scene_frame()
     try:
         await asyncio.sleep(0.05)
+        gate._last_hands = [hand_at(gate, 300, 0)]
+        gate._hands_trip(FRAME, gate._last_hands)   # fills the hand circles to draw
         jpeg = gate.latest_jpeg()
     finally:
         gate.stop()
@@ -170,37 +195,142 @@ async def test_run_loop_applies_injection(tmp_path):
         gate.stop()
         await runner
     assert world.needs_reconcile is True
-    # A trip snapshot was saved because a real frame was present during run().
-    saved = list((tmp_path / "safety").glob("trip_*.jpg"))
+    saved = list((tmp_path / "safety").glob("trip_*.jpg"))   # a trip snapshot was saved
     assert len(saved) == 1
 
 
-# ---- zone geometry (pixel -> table mm -> point-in-zone) ----------------------------------
+# ---- moving bubbles ----------------------------------------------------------------------
 
 
-def test_points_trip_uses_zone_geometry():
-    """A landmark over the arm zone trips; one over the (non-trip) build zone does not."""
-    gate, _, _, _ = make_gate()
-    frame = np.zeros((480, 640, 3), np.uint8)
-    gate._fixed_H = _demo_homography(frame.shape, ZONES)   # markerless pixel<->mm mapping
-
-    def pixel_for(x_mm, y_mm):
-        u, v = sm.to_pixel(gate._fixed_H, (x_mm / 1000.0, y_mm / 1000.0))
-        return (float(u), float(v))
-
-    in_arm = pixel_for(255, 40)     # inside arm_zone [x110..400, y-150..230]
-    in_build = pixel_for(260, -380)  # inside build_zone, which is NOT a trip zone
-    assert gate._points_trip(frame, [in_arm]) is True
-    assert gate._points_trip(frame, [in_build]) is False
+async def test_hand_near_arm_trips():
+    gate, bench, _, _ = make_gate()
+    bench.tool_mm = [250, 150, 80]
+    await gate.poll_arm_state()
+    assert gate.mode == "bubbles" and gate.tool_xy == (250.0, 150.0)
+    assert gate._hands_trip(FRAME, [hand_at(gate, 260, 230)]) is True    # just past the gripper
+    assert gate._hands_trip(FRAME, [hand_at(gate, 120, 140)]) is True    # beside the forearm
 
 
-def test_handoff_zone_respects_handover_flag():
-    gate, _, _, _ = make_gate()
-    frame = np.zeros((480, 640, 3), np.uint8)
-    gate._fixed_H = _demo_homography(frame.shape, ZONES)
-    u, v = sm.to_pixel(gate._fixed_H, (225 / 1000.0, -210 / 1000.0))  # inside handoff_zone
-    hand = [(float(u), float(v))]
+async def test_hand_far_from_arm_does_not_trip():
+    """Someone typing at the side must not trip, even inside the old fixed arm_zone."""
+    gate, bench, _, _ = make_gate()
+    bench.tool_mm = [300, 200, 80]                 # arm reaching to the left
+    await gate.poll_arm_state()
+    assert gate._hands_trip(FRAME, [hand_at(gate, 200, -350)]) is False   # typing off to the right
+    assert gate._hands_trip(FRAME, [hand_at(gate, 300, -120)]) is False   # in arm_zone, but far
+    assert gate._in_arm_zone(300, -120)                                  # (old gate tripped here)
 
-    assert gate._points_trip(frame, hand) is True    # handover not allowed -> trips
+
+async def test_bubble_follows_the_moving_arm():
+    gate, bench, _, _ = make_gate()
+    hand = [hand_at(gate, 300, -200)]
+    bench.tool_mm = [300, 200, 80]
+    await gate.poll_arm_state()
+    assert gate._hands_trip(FRAME, hand) is False   # arm on the far side
+    bench.tool_mm = [300, -180, 80]                 # arm swings over to the hand
+    await gate.poll_arm_state()
+    assert gate._hands_trip(FRAME, hand) is True
+
+
+async def test_two_hands_any_one_trips():
+    gate, bench, _, _ = make_gate()
+    bench.tool_mm = [300, 0, 80]
+    await gate.poll_arm_state()
+    far, near = hand_at(gate, 150, -400), hand_at(gate, 320, 20)
+    assert gate._hands_trip(FRAME, [far]) is False
+    assert gate._hands_trip(FRAME, [far, near]) is True
+
+
+async def test_handover_skips_the_check():
+    gate, bench, _, _ = make_gate()
+    bench.tool_mm = [250, 0, 80]
+    await gate.poll_arm_state()
+    hand = [hand_at(gate, 260, 0)]                  # right on the gripper
+    assert gate._hands_trip(FRAME, hand) is True
     gate.set_handover(True)
-    assert gate._points_trip(frame, hand) is False   # handover in progress -> allowed
+    assert gate._hands_trip(FRAME, hand) is False
+    bench.state_error = ConnectionError("down")     # handover also skips the zones fallback
+    gate._tool_ts -= 10
+    assert gate.mode == "zones" and gate._hands_trip(FRAME, hand) is False
+
+
+# ---- state() failure -> fixed-zone fallback ----------------------------------------------
+
+
+async def test_state_failure_falls_back_to_arm_zone():
+    gate, bench, bus, _ = make_gate()
+    bench.state_error = ConnectionError("station down")
+    await gate.poll_arm_state()
+    assert gate.mode == "zones" and gate.tool_xy is None
+    assert gate._hands_trip(FRAME, [hand_at(gate, 300, -120)]) is True    # inside arm_zone
+    assert gate._hands_trip(FRAME, [hand_at(gate, 200, -400)]) is False   # build zone
+    logs = [e.payload["text"] for e in bus.recent(types={EventType.LOG})]
+    assert any("falling back" in t for t in logs)
+
+
+async def test_stale_state_falls_back_then_recovers():
+    gate, bench, _, _ = make_gate()
+    bench.tool_mm = [300, 200, 80]
+    await gate.poll_arm_state()
+    hand = [hand_at(gate, 300, -120)]               # in arm_zone, far from the arm
+    assert gate._hands_trip(FRAME, hand) is False
+
+    bench.state_error = RuntimeError("boom")
+    await gate.poll_arm_state()
+    assert gate.mode == "bubbles"                   # one failure: last reading still fresh
+    gate._tool_ts -= 10                             # ...until it goes stale
+    assert gate.mode == "zones" and gate._hands_trip(FRAME, hand) is True
+
+    bench.state_error = None
+    await gate.poll_arm_state()
+    assert gate.mode == "bubbles" and gate._hands_trip(FRAME, hand) is False
+
+
+async def test_slow_state_is_not_stacked_or_cancelled():
+    """A hanging state() times out the poll, but is never cancelled or called twice at once."""
+    gate, bench, _, _ = make_gate()
+    bench.state_delay = 0.2
+    await gate.poll_arm_state()
+    await gate.poll_arm_state()
+    assert gate.tool_xy is None and gate.mode == "zones"
+    assert bench.state_calls == 1                   # still the first call in flight
+    await asyncio.sleep(0.25)
+    await gate.poll_arm_state()                     # the slow call has now answered
+    assert gate.tool_xy == (300.0, 0.0)
+
+
+# ---- end to end through run(), with a fake hand tracker ----------------------------------
+
+
+class FakeTracker:
+    def __init__(self) -> None:
+        self.hands: list[np.ndarray] = []
+
+    def detect(self, frame):
+        return [SimpleNamespace(landmarks=h) for h in self.hands]
+
+
+async def test_run_loop_trips_and_clears_with_moving_arm(tmp_path):
+    gate, bench, bus, world = make_gate(tmp_path)
+    gate._tracker = tracker = FakeTracker()
+    tracker.hands = [hand_at(gate, 300, -280)]      # outside arm_zone too (startup = fallback)
+    bench.tool_mm = [300, 200, 80]
+    runner = asyncio.create_task(gate.run())
+    try:
+        await asyncio.sleep(0.1)
+        assert gate.state.hand_in_zone is False      # hand far from the arm
+
+        bench.tool_mm = [300, -220, 80]              # the arm sweeps toward the hand
+        await asyncio.sleep(0.1)
+        assert gate.state.hand_in_zone is True and bench.hold_reasons == ["hand"]
+
+        tracker.hands = []                           # hand leaves
+        await asyncio.sleep(0.1)
+        assert gate.state.hand_in_zone is False and bench.motion_held is False
+    finally:
+        gate.stop()
+        await runner
+    states = [e.payload["state"] for e in safety_events(bus)]
+    assert states == ["trip", "clear"]
+    assert world.needs_reconcile is True
+    assert safety_events(bus)[0].payload["reason"] == "hand near arm"

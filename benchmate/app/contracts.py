@@ -147,10 +147,11 @@ class EventType(StrEnum):
     TASK = "task"  # {"op": "push"|"pop"|"update"|"done"|"failed"|"cancelled", "frame": TaskFrame.to_dict()}
     SKILL = "skill"  # {"phase": "start"|"result", "tool": str, "args": dict, "result": dict|None, "ms": int|None}
     INVENTORY = "inventory"  # {"item": InventoryItem.to_dict(), "from": str|None, "reason": str}
-    SAFETY = "safety"  # {"state": "trip"|"clear"|"estop"|"estop_cleared", "reason": str, "snapshot_jpeg": str|None}
+    SAFETY = "safety"  # {"state": "trip"|"clear"|"estop"|"estop_cleared", "reason": str, "snapshot_jpeg": str|None, "error": str|None (optional; set -> HUD error popup)}
     CONTRACT = "contract"  # {"agreed": bool, "robot_scope": str, "human_scope": str, "hooks": [str]}
     METRIC = "metric"  # {"name": str, "value": float}
     LOG = "log"  # {"level": "info"|"warn"|"error", "text": str}  -- debug panel only
+    FRAME = "frame"  # {"jpeg_b64": str}  -- /stream video only: sent as `event: frame`, never on the bus
 
 
 EventSource = Literal["orchestrator", "planner", "safety", "world", "hud", "skills"]

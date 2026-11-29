@@ -381,10 +381,11 @@ class EventType(StrEnum):
     TASK = "task"  # {"op": "push"|"pop"|"update"|"done"|"failed"|"cancelled", "frame": TaskFrame.to_dict()}
     SKILL = "skill"  # {"phase": "start"|"result", "tool": str, "args": dict, "result": dict|None, "ms": int|None}
     INVENTORY = "inventory"  # {"item": InventoryItem.to_dict(), "from": str|None, "reason": str}
-    SAFETY = "safety"  # {"state": "trip"|"clear"|"estop"|"estop_cleared", "reason": str, "snapshot_jpeg": str|None}
+    SAFETY = "safety"  # {"state": "trip"|"clear"|"estop"|"estop_cleared", "reason": str, "snapshot_jpeg": str|None, "error": str|None (optional; set -> HUD error popup)}
     CONTRACT = "contract"  # {"agreed": bool, "robot_scope": str, "human_scope": str, "hooks": [str]}
     METRIC = "metric"  # {"name": str, "value": float}
     LOG = "log"  # {"level": "info"|"warn"|"error", "text": str}  -- debug panel only
+    FRAME = "frame"  # {"jpeg_b64": str}  -- /stream video only: sent as `event: frame`, never on the bus
 
 
 EventSource = Literal["orchestrator", "planner", "safety", "world", "hud", "skills"]
@@ -487,8 +488,11 @@ nearest box centre, within 80 on the 0–1000 scale. Items in `sorted:*`, `hande
 | `contract` | orchestrator | the split contract card, with Agree & Start when `agreed` is false |
 | `metric` | orchestrator | metrics strip |
 | `log` | anyone | debug log panel only |
+| `frame` | hud, per `/stream` connection (not the bus) | centre video panel |
 
 `snapshot_jpeg` is a path served by the HUD at `/data/safety/<file>.jpg`.
+A `safety` event with `error` set, or a `log` event at level `error` from source `safety`, opens
+the HUD's safety error popup; every safety event and safety-loop log line is listed in its safety log.
 
 ### 5.7 Message routing (`classify_message`)
 
@@ -613,9 +617,9 @@ falls back to a fixed zone only when it doesn't know where the arm is.
 |---|---|---|---|
 | `GET /` | | `static/index.html` | |
 | `GET /state` | | the §5.10 JSON | `bridge.get_state_fn()` |
-| `GET /stream` | | `text/event-stream`: first a `snapshot`, then every bus event as `data: <Event.to_dict() JSON>\n\n` | `bus.subscribe()` |
-| `GET /video` (alias `/video_feed`) | | `multipart/x-mixed-replace` MJPEG at about 10 fps | `bridge.get_frame_fn()` → JPEG bytes |
-| `POST /command` | `{"text": str, "source": "text"\|"voice"\|"button"}` | **202** `{"accepted": true, "kind": "<MessageKind>", "verb": str\|null}` | `bridge.on_command_fn(text, source)` |
+| `GET /stream` (`?video=0` drops frames) | | `text/event-stream`: first a `snapshot`, then every bus event as `data: <Event.to_dict() JSON>\n\n`; plus video at about 10 fps as `event: frame\ndata: {"type": "frame", "ts", "payload": {"jpeg_b64"}}\n\n` (no `id:`; not on the bus or in replay) | `bus.subscribe()`, `bridge.get_frame_fn()` |
+| `GET /video` (alias `/video_feed`) | | `multipart/x-mixed-replace` MJPEG at about 10 fps (fallback; the HUD uses `/stream` frames) | `bridge.get_frame_fn()` → JPEG bytes |
+| `POST /command` | `{"text": str, "source": "text"\|"voice"\|"button"}` | **202** `{"accepted": true, "kind": "<MessageKind>", "verb": str\|null, "reply": str\|null}`; `reply` is the first robot `chat` within 1.5 s of `on_command` returning (it is still published on the bus) | `bridge.on_command_fn(text, source)` |
 | `POST /resume` | | **202** | `bridge.on_resume_fn()` |
 | `POST /estop` | | **200** `{"stopped": true}`, returned only after `bench.stop()` | `bridge.on_estop_fn()`: hold motion, `estop = True`, phase `ESTOPPED`, no Gemini |
 | `POST /reset` | | **202** | `bridge.on_reset_fn()`: new session (clear stack, re-detect inventory, phase `NEGOTIATING`) |

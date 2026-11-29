@@ -122,6 +122,9 @@ async def session(settings: dict, mode: str, planner_kind: str, *, data_dir: Pat
             SafetyGate = NullSafety
             fallbacks.append("SafetyGate (W2): no hand detection, /debug/hand only")
         safety = SafetyGate(bench, bus, world, load_zones(), safety_settings(settings, mode, data_dir))
+        if SafetyGate is not NullSafety and optional("skills.hand_tracker", "HandTracker") is None:
+            # W2's gate detects hands with W1's skills/hand_tracker.py (on w1-robot until merged).
+            fallbacks.append("NO HAND DETECTION: skills/hand_tracker.py (W1) is missing; merge w1-robot")
         detect_fn = (lambda: mock_detections(bench)) if mode == "mock" else None
         if planner_kind == "fake" and mode != "mock":
             fallbacks.append("planner fake outside mock mode: no detector, so the inventory starts empty")

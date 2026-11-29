@@ -15,7 +15,8 @@ The project plan is `benchmate/Hebbian Hackathon Nov 29 2026.pdf`. Robot-skill d
 2. Import shared types from `benchmate/app/contracts.py` (§5.4). Never redefine them locally.
 3. Build against `MockBenchMate` first (no robot needed), then the simulator. Use the real arm
    only in your slot (§8).
-4. From `benchmate/`, run `uv run pytest tests/test_*.py` before every push.
+4. From `benchmate/`, run `uv run pytest tests/test_*.py` before every push. It includes
+   `tests/test_interfaces.py`, which checks your module against the exact calls Stream A makes (§5.15).
 5. Move the arm **only** through `skills/api.py` (`BenchMate`). Never open serial ports and
    never call RUA motion directly from `app/`.
 
@@ -799,7 +800,7 @@ logs `stand-in: ...` at startup when it can't:
 |---|---|---|
 | `ensure_motion_gate(bench)` | W1's `hold_motion` on `BenchMate` and `MockBenchMate` | Attached only when `bench` has no `hold_motion`. It wraps each §5.3 primitive on the `bench.arm` instance (the mock's `_work`) with `await gate.wait()`, so a held skill blocks at its next primitive. Its `revision()` counts moves; W1's real one should read the station's `arms[0].revision`. Sim-tested: STOP froze the arm (0.0000 rad drift over 3 s) and `continue` resumed it. |
 | `SimpleWorld` | W2's `app/world_state.py` `WorldState` | Implements §5.5 and §5.12 minimally |
-| `NullSafety` | W2's `app/safety.py` `SafetyGate` | No hand detection: `inject()` only, plus `latest_jpeg()` with the inventory drawn |
+| `NullSafety` | W2's `app/safety.py` `SafetyGate` (**on `main` since 11:24**; passes `tests/test_interfaces.py`) | Only used if `app/safety.py` is missing. No hand detection: `inject()` only |
 | `mock_detections(bench)` | `Planner.detect_items` | Mock mode only: the mock's loose items as 0–1000 boxes |
 
 **W2: what the orchestrator calls on `WorldState`**
@@ -849,6 +850,24 @@ logs `stand-in: ...` at startup when it can't:
 - `on_debug_hand_fn` is `None` in real mode: never fake a hand on the real arm.
 - `contract.hooks` is fixed in code (`planner.HOOKS`: "pass me <part>", "hold my board", "stop",
   "continue"), so the card never offers something BenchMate can't do. Gemini only writes the two scope lines.
+
+**Dependencies and merging** (checked by building this branch + `main` + `w1-robot` together:
+104 tests pass, and the trip → hold → clear → resume flow runs end to end):
+- `pyproject.toml` core dependencies now include `fastapi`, `uvicorn[standard]`, `pyyaml`,
+  `mediapipe>=1.2.3`, `python-dotenv` and **`google-genai`**. `google-genai` is core, not just in the
+  `gemini` extra, because the devcontainer's `uv sync --group dev` uninstalled it.
+- Merging `w1-robot` conflicts only in `pyproject.toml` (both add `mediapipe>=1.2.3`; keep the
+  longer list) and `uv.lock`: take either side, then run `uv lock` and commit the result.
+- W2's `app/safety.py` detects hands with W1's `skills/hand_tracker.py`, which is only on `w1-robot`.
+  Until that's merged, the gate logs `ModuleNotFoundError` about 12 times a second and **detects no
+  hands**, while the badge still says CLEAR. `app.main` prints `stand-in: NO HAND DETECTION ...` at
+  startup in that case. **W1: merge `w1-robot` into `main` first.**
+- `app.main` passes W2's gate `scene_map_path` for the mode (`config/sim_scene_map.json` in sim), plus
+  absolute `safety.hand_model` and `safety_dir` paths.
+- `SafetyGate.inject(False)` latches: real hand detection stays off until `inject(True)`. That's fine
+  for mock and sim, but restart the app after using `/debug/hand` or `/hand`.
+- W4: call `bridge.get_frame_fn()` on the event loop, not in `asyncio.to_thread`. W2's
+  `latest_jpeg()` draws the inventory, which changes on the loop.
 
 **Steps decided in code, not by the model** (cheaper and more reliable): placing a just-picked
 SORT_KIT part in `KIND_TO_BIN[kind]` (the fast path, skipped while messages are waiting); for
@@ -1046,8 +1065,9 @@ events.
 A minimal test plan that fits in one 20-minute slot. Each step must pass before the next one.
 Gemini spend for the whole plan is under $0.30.
 
-> **Safety first.** Until W2's `app/safety.py` exists, real mode runs with the `NullSafety` stand-in.
-> **Nothing detects hands**: keep hands out of the arm zone while it moves. The one exception is
+> **Safety first.** Hands are detected only when W2's `app/safety.py`, W1's `skills/hand_tracker.py`,
+> `models/hand_landmarker.task` and a real `config/scene_map.json` are all present, and `app.main`
+> prints no `NO HAND DETECTION` or `SafetyGate` stand-in line at startup. Until then, **nothing detects hands**: keep hands out of the arm zone while it moves. The one exception is
 > step 6, where an open hand waits still at the handoff spot for the delivery. One person sits at
 > the console, ready to type `stop` or `/estop`, with the arm's power cut-off within reach.
 
@@ -1075,7 +1095,7 @@ Run everything from `benchmate/`, and keep a log of each run:
 a calibration or detection problem (W1, or the Gemini prompt); a wrong decision means the planner
 (W3). Don't retry a failed step more than twice in one slot.
 
-**Later, when W2's `SafetyGate` lands:** add a hand trip (reach into the arm zone mid-move: the arm
+**Once hand detection works (see the box above):** add a hand trip (reach into the arm zone mid-move: the arm
 halts, and when the hand leaves, the reconcile marks the part you took as `taken_by_human`), and check
 that a hand in the handoff zone during step 6 does not trip it.
 

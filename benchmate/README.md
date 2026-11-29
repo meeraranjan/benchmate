@@ -82,6 +82,48 @@ The sim scene has five parts (one stacked on another), three trays, four table m
 slanted "phone" camera (`sim_overhead`), the wrist camera (`sim_wrist`) and a skin-coloured
 bowl standing in for an open hand (test scripts place it via `/tmp/bm-sim/hand.json`).
 
+## Run the app (backend + HUD)
+
+One process serves both. The FastAPI backend (`app/api/routes.py`) also serves the frontend
+(`static/index.html`), so there is no separate frontend server or build step.
+
+```sh
+cd benchmate
+uv run python -m app.main --mode mock                     # mock arm, rules planner, free
+uv run python -m app.main --mode mock --planner gemini    # real Gemini turns (needs GEMINI_API_KEY)
+uv run python -m app.main --mode mock --failure-rate 0.3  # skills fail sometimes: retries and questions
+# or, with pip:  pip install -r ../requirements.txt && python -m app.main --mode mock
+```
+
+Open <http://127.0.0.1:8000>. `app/main.py` runs the real orchestrator (`app/orchestrator.py`)
+and serves the HUD through `app/hud.py`. Press **Agree & Start**, then try "pass me the
+screwdriver", "stop", "continue", the E-stop button (or Esc) and Reset. The right-hand column
+shows the planner's last turn, the task stack (Stream A) and the inventory (Stream B).
+`stubs/fake_orchestrator.py` is an older, scripted stand-in kept for HUD-only work.
+
+| Route | | What it does |
+|---|---|---|
+| `GET /` | | the HUD |
+| `POST /command` | 202 | `{"text": str, "source": "text"\|"voice"\|"button"}` → `{"accepted", "kind", "verb", "reply"}` (`reply`: the robot's first chat line, or null) |
+| `POST /resume` | 202 | continue after a stop, or finish a waiting task |
+| `POST /estop` | 200 | returned only after the arm stopped; 504/500 means **not confirmed** |
+| `POST /reset` | 202 | new task session, runs in the background (409 while one is running) |
+| `GET /state` | | the current state snapshot |
+| `GET /stream` | | SSE: a snapshot, recent history, every bus event, and video as `event: frame` (base64 JPEG, ~10 fps; `?video=0` turns it off) |
+| `GET /video` | | MJPEG camera feed (alias `/video_feed`), the HUD's fallback |
+| `POST /debug/hand` | 202 | `{"in_zone": bool}`: fake a hand in the zone (mock/sim only) |
+| `GET /docs` | | interactive API docs |
+
+Errors are always JSON: `{"error": "<code>", "detail": ...}`, e.g. `invalid_request` (422),
+`command_timeout` (504), `reset_in_progress` (409).
+
+Quick check from a terminal:
+
+```sh
+curl -N http://127.0.0.1:8000/stream &
+curl -X POST http://127.0.0.1:8000/command -H 'content-type: application/json' -d '{"text":"agree"}'
+```
+
 ## Skills: inputs and outputs
 
 ### Calling them

@@ -8,6 +8,7 @@ hebbian-rua[gemini]==0.1.8
 numpy>=2.1
 opencv-python-headless>=4.10
 cyclopts>=3.0
+uv
 
 # Gemini planner (pyproject extra "gemini")
 google-genai>=1.0
